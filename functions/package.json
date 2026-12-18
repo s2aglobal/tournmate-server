@@ -48,6 +48,8 @@
     "backfill:player-private": "npm run build && node lib/scripts/backfillPlayerPrivate.js",
     "test:emulator-player-privacy": "npm run build && firebase emulators:exec --only firestore,auth,storage --project demo-tournmate \"node lib/scripts/emulatorPlayerPrivacyChecks.js\"",
     "test:rules-player-privacy": "bash ../tools/rules-test/run-player-privacy.sh",
+    "test:emulator-private-sessions": "npm run build && firebase emulators:exec --only firestore --project demo-tournmate \"node lib/scripts/emulatorPrivateSessionChecks.js\"",
+    "test:rules-private-sessions": "bash ../tools/rules-test/run-private-sessions.sh",
     "seed:showcase": "npm run build && node lib/scripts/seedShowcase.js"
   },
   "engines": {

@@ -555,6 +555,33 @@ service cloud.firestore {
         && (ids.size() == 0 || (ids.size() == 1 && isOwnPlayer(ids[0])));
     }
 
+    // ─── Private Open Play (private-open-play-design.md) ─
+    // Written only by the Open Play callables (Admin SDK). Readable by the
+    // host, attendees and waitlist (memberUids, which always includes the
+    // host) and by players invited in the app (invitedUids). App queries
+    // must filter on `memberUids array-contains uid` or
+    // `invitedUids array-contains uid`, so a list query can be proven
+    // against this rule. Old apps never touch this collection, and the
+    // playSessions rules below are unchanged.
+    match /privateSessions/{sessionId} {
+      allow read: if isAuthenticated()
+        && (request.auth.uid in resource.data.get('memberUids', [])
+            || request.auth.uid in resource.data.get('invitedUids', []));
+      allow write: if false;
+
+      // Removed players (host-only view). One get() of the parent session.
+      match /hostOnly/{docId} {
+        allow read: if isAuthenticated()
+          && get(/databases/$(database)/documents/privateSessions/$(sessionId)).data.hostId == request.auth.uid;
+        allow write: if false;
+      }
+    }
+
+    // Invite codes: server-only (callables previewInvite / joinByInvite).
+    match /privateSessionInvites/{code} {
+      allow read, write: if false;
+    }
+
     match /playSessions/{sessionId} {
       allow read: if true;
 

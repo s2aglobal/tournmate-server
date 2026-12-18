@@ -1,5 +1,7 @@
 import { onCall } from "firebase-functions/v2/https";
-import { getFirestore, FieldValue, Firestore, Timestamp, Transaction, DocumentData } from "firebase-admin/firestore";
+import {
+  getFirestore, FieldValue, Firestore, Timestamp, Transaction, DocumentData, DocumentReference,
+} from "firebase-admin/firestore";
 import { randomUUID } from "crypto";
 import { fail } from "./errors";
 import {
@@ -7,11 +9,14 @@ import {
   requirePlayer, requireString, requireUid,
 } from "./shared";
 import {
-  MAX_COURTS, capacityFor, findClashingSessions, mixedSlotsPerGender, sessionCapacity, sessionCourts,
-  sessionMixedCap, sessionWindow,
+  MAX_COURTS, PRIVATE_SESSIONS, PUBLIC_SESSIONS, SESSION_COLLECTIONS, capacityFor, findClashingSessions,
+  locateSession, mixedSlotsPerGender, sessionCapacity, sessionCourts, sessionMixedCap, sessionWindow,
 } from "../services/openPlay";
-import { PlayerRef, playerById, playerForUid, resolveDocId, sameId } from "../services/identity";
+import { PlayerRef, playerById, playerForUid, sameId } from "../services/identity";
 import { notifyPlayer } from "../services/notifyPlayer";
+import {
+  displayInviteCode, hostStateRef, newInviteCode, requirePrivateSessionsEnabled, revokeInvite, stringIds, writeInvite,
+} from "../services/privateSessions";
 import { PlayerDoc, isSportType, parseSportType, sportEmoji } from "../types";
 
 /*
@@ -26,6 +31,12 @@ import { PlayerDoc, isSportType, parseSportType, sportEmoji } from "../types";
  * createdAt, timeZone, sportType, courts (1–4; set through these
  * callables). Server-only: maxPlayers (courts × per court + 2 bench),
  * endsAt, waitlistIds, attendeeUids.
+ *
+ * Private sessions (private-open-play-design.md) live in `privateSessions`
+ * with the same fields plus visibility, memberUids, invitedUids,
+ * invitedPlayerIds and inviteCode. Every callable here works on either
+ * collection (locateSession); private-only callables are in
+ * privateSessions.ts.
  */
 
 export const DEFAULT_DURATION_MINUTES = 90;
@@ -163,9 +174,18 @@ async function notifyPromoted(db: Firestore, sessionId: string, s: DocumentData,
       type: "session_waitlist_promoted",
       title: `You're in! ${sportEmoji(parseSportType(s.sportType))}`,
       body: `A spot opened up: you're now playing in ${sessionLabel(s)}.`,
-      data: { sessionId },
+      data: sessionData(sessionId, s),
     });
   }
+}
+
+/** Shared with removeSessionPlayer (privateSessions.ts). */
+export const promoteWaitlisted = pickPromotions;
+export const notifyPromotedPlayers = notifyPromoted;
+
+/** Notification data: `sessionId` (old apps route on it) plus `visibility` for private sessions. */
+export function sessionData(sessionId: string, s: DocumentData): Record<string, string> {
+  return s.visibility === "private" ? { sessionId, visibility: "private" } : { sessionId };
 }
 
 function idsOf(v: unknown): string[] {
@@ -201,7 +221,11 @@ function sessionLabel(s: DocumentData): string {
  * createSession({ title?, venue, venueAddress?, venueLatitude?, venueLongitude?,
  *   countryCode?, postalCode?, date, durationMinutes?, skillLevel?, gameType?,
  *   costPerPerson?, currency?, notes?, preferredAgeGroup?, timeZone?, sportType?,
- *   courts? (1–4, default 1), sessionId? }) -> { sessionId }
+ *   courts? (1–4, default 1), sessionId?, visibility? ("public" | "private") })
+ *   -> { sessionId, inviteCode? }
+ * Private sessions need `config/app.privateSessions` (PRIVATE_SESSIONS_DISABLED
+ * otherwise), go to `privateSessions` with a fresh invite code, and are
+ * never broadcast. Old apps never send `visibility`.
  */
 export const createSession = onCall(CALLABLE_OPTS, async (req) => {
   const uid = requireUid(req);
@@ -215,6 +239,12 @@ export const createSession = onCall(CALLABLE_OPTS, async (req) => {
   f.sportType ??= "badminton";
   validateSessionValues(f);
   const courts = readCourts(d) ?? DEFAULT_COURTS;
+  const visibility = d.visibility ?? "public";
+  if (visibility !== "public" && visibility !== "private") {
+    fail("invalid-argument", "INVALID_ARGUMENT", "visibility must be public or private.");
+  }
+  const isPrivate = visibility === "private";
+  const inviteCode = isPrivate ? newInviteCode() : undefined;
 
   let sessionId = randomUUID().toUpperCase();
   if (d.sessionId !== undefined) {
@@ -226,16 +256,21 @@ export const createSession = onCall(CALLABLE_OPTS, async (req) => {
   const start = f.date as Date;
   const minutes = f.durationMinutes as number;
   const end = new Date(start.getTime() + minutes * 60_000);
-  const ref = db.collection("playSessions").doc(sessionId);
+  const ref = db.collection(isPrivate ? PRIVATE_SESSIONS : PUBLIC_SESSIONS).doc(sessionId);
 
   await db.runTransaction(async (tx) => {
+    if (isPrivate) await requirePrivateSessionsEnabled(db, tx);
     const me = await requirePlayer(db, uid, tx);
     if (f.gameType === "mixed" && !genderOf(me.data)) {
       fail("failed-precondition", "GENDER_REQUIRED", "Set your gender to host a mixed session.");
     }
-    const hosted = await tx.get(db.collection("playSessions").where("hostId", "==", uid));
+    // The host limit and the host's own clashes count public and private sessions together.
+    const hosted = [];
+    for (const collection of SESSION_COLLECTIONS) {
+      hosted.push(...(await tx.get(db.collection(collection).where("hostId", "==", uid))).docs);
+    }
     const now = Date.now();
-    const upcoming = hosted.docs.filter((s) =>
+    const upcoming = hosted.filter((s) =>
       (s.get("status") ?? "active") === "active" && sessionWindow(s.data()).start.getTime() > now);
     if (upcoming.length >= HOST_SESSION_LIMIT) {
       fail("resource-exhausted", "HOST_LIMIT",
@@ -248,7 +283,11 @@ export const createSession = onCall(CALLABLE_OPTS, async (req) => {
     });
     if (ownOverlap) fail("failed-precondition", "SESSION_CLASH", clashMessage(ownOverlap.data()));
     await failOnClash(db, tx, me.id, start, end, null);
-    if ((await tx.get(ref)).exists) fail("already-exists", "INVALID_ARGUMENT", "That session already exists.");
+    for (const collection of SESSION_COLLECTIONS) {
+      if ((await tx.get(db.collection(collection).doc(sessionId))).exists) {
+        fail("already-exists", "INVALID_ARGUMENT", "That session already exists.");
+      }
+    }
 
     const doc: DocumentData = {
       title: (f.title as string | undefined) || "Open Play",
@@ -274,8 +313,28 @@ export const createSession = onCall(CALLABLE_OPTS, async (req) => {
     for (const key of ["venueLatitude", "venueLongitude", "countryCode", "postalCode", "costPerPerson", "notes", "timeZone"]) {
       if (f[key] !== undefined && f[key] !== null && f[key] !== "") doc[key] = f[key];
     }
+    if (isPrivate) {
+      doc.visibility = "private";
+      doc.memberUids = [uid];
+      doc.invitedUids = [];
+      doc.invitedPlayerIds = [];
+      doc.inviteCode = inviteCode;
+      doc.inviteCodeUpdatedAt = Timestamp.now();
+      writeInvite(db, tx, inviteCode!, sessionId, uid);
+      tx.set(hostStateRef(db, sessionId), { removedUids: [], removedPlayerIds: [] });
+    }
     tx.set(ref, doc);
   });
+  if (isPrivate) {
+    const host = await playerForUid(db, uid);
+    await notifyPlayer(db, host?.data, {
+      type: "session_created",
+      title: "Private session posted 🔒",
+      body: `Share the invite link (code ${displayInviteCode(inviteCode!)}) so your group can join.`,
+      data: { sessionId, visibility: "private" },
+    });
+    return { sessionId, inviteCode };
+  }
   return { sessionId };
 });
 
@@ -291,12 +350,11 @@ export const updateSession = onCall(CALLABLE_OPTS, async (req) => {
   const uid = requireUid(req);
   const d = dataOf(req);
   const db = getFirestore();
-  const sessionId = await resolveDocId(db, "playSessions", requireString(d, "sessionId", 64));
+  const { id: sessionId, ref } = await locateSession(db, requireString(d, "sessionId", 64));
   const f = readSessionFields(d);
   const courtsIn = readCourts(d);
 
   const result = await db.runTransaction(async (tx) => {
-    const ref = db.collection("playSessions").doc(sessionId);
     const snap = await tx.get(ref);
     if (!snap.exists) fail("not-found", "NOT_FOUND", "This session no longer exists.");
     const s = snap.data()!;
@@ -389,22 +447,48 @@ export const updateSession = onCall(CALLABLE_OPTS, async (req) => {
 
 // ─── joinSession ────────────────────────────────────────
 
-/** joinSession({ sessionId }) -> { status: "joined" | "waitlisted" } */
+/**
+ * joinSession({ sessionId }) -> { status: "joined" | "waitlisted" }
+ * A private session needs an in-app invite (invitedUids); otherwise
+ * NOT_INVITED. Invite links go through joinByInvite.
+ */
 export const joinSession = onCall(CALLABLE_OPTS, async (req) => {
   const uid = requireUid(req);
   const db = getFirestore();
-  const sessionId = await resolveDocId(db, "playSessions", requireString(dataOf(req), "sessionId", 64));
+  const { id: sessionId, ref, isPrivate } = await locateSession(db, requireString(dataOf(req), "sessionId", 64));
 
-  return db.runTransaction(async (tx) => {
-    const ref = db.collection("playSessions").doc(sessionId);
+  const result = await db.runTransaction(async (tx) => {
     const snap = await tx.get(ref);
     if (!snap.exists) fail("not-found", "NOT_FOUND", "This session no longer exists.");
     const s = snap.data()!;
     const me = await requirePlayer(db, uid, tx);
+    if (isPrivate) {
+      const already = idsOf(s.attendeeIds).some((id) => sameId(id, me.id)) || idsOf(s.waitlistIds).some((id) => sameId(id, me.id));
+      if (!already && !stringIds(s.invitedUids).includes(uid)) {
+        fail("permission-denied", "NOT_INVITED", "This is a private session. Ask the host for the invite link.");
+      }
+    }
+    return joinInTx(db, tx, ref, sessionId, s, me, uid);
+  });
+  if (isPrivate && result.added) await notifyHostOfJoin(db, sessionId, result.session, result.me, result.status);
+  return { status: result.status };
+});
+
+/**
+ * Adds `me` to a session's attendees, or its waitlist when full (mixed:
+ * their gender's slots). All Open Play checks apply. Private sessions also
+ * get `memberUids` (so the joiner can read the doc) and lose the invite.
+ * Shared by joinSession and joinByInvite. `added` is false when the player
+ * was already in.
+ */
+export async function joinInTx(
+  db: Firestore, tx: Transaction, ref: DocumentReference, sessionId: string, s: DocumentData, me: PlayerRef, uid: string,
+): Promise<{ status: "joined" | "waitlisted"; added: boolean; session: DocumentData; me: PlayerRef }> {
+  {
     const attendees = idsOf(s.attendeeIds);
     const waitlist = idsOf(s.waitlistIds);
-    if (attendees.some((id) => sameId(id, me.id))) return { status: "joined" as const };
-    if (waitlist.some((id) => sameId(id, me.id))) return { status: "waitlisted" as const };
+    if (attendees.some((id) => sameId(id, me.id))) return { status: "joined", added: false, session: s, me };
+    if (waitlist.some((id) => sameId(id, me.id))) return { status: "waitlisted", added: false, session: s, me };
 
     const { start, end } = sessionWindow(s);
     if ((s.status ?? "active") !== "active" || start.getTime() <= Date.now()) {
@@ -425,17 +509,44 @@ export const joinSession = onCall(CALLABLE_OPTS, async (req) => {
       const genders = await attendeeGenders(db, tx, attendees);
       full = genders.filter((g) => g === myGender).length >= sessionMixedCap(s);
     }
+    const isPrivate = s.visibility === "private";
+    const privateFields: DocumentData = isPrivate ? {
+      memberUids: FieldValue.arrayUnion(uid),
+      invitedUids: FieldValue.arrayRemove(uid),
+      invitedPlayerIds: idsOf(s.invitedPlayerIds).filter((id) => !sameId(id, me.id)),
+    } : {};
     if (full) {
-      tx.update(ref, { waitlistIds: FieldValue.arrayUnion(me.id) });
-      return { status: "waitlisted" as const };
+      tx.update(ref, { waitlistIds: FieldValue.arrayUnion(me.id), ...privateFields });
+      return { status: "waitlisted", added: true, session: s, me };
     }
     tx.update(ref, {
       attendeeIds: FieldValue.arrayUnion(me.id),
       attendeeUids: FieldValue.arrayUnion(uid),
+      ...privateFields,
     });
-    return { status: "joined" as const };
+    return { status: "joined", added: true, session: s, me };
+  }
+}
+
+/**
+ * Private sessions: the host is told about joins by the callable (public
+ * sessions get this from the onSessionJoined trigger).
+ */
+export async function notifyHostOfJoin(
+  db: Firestore, sessionId: string, s: DocumentData, me: PlayerRef, status: "joined" | "waitlisted",
+): Promise<void> {
+  if (!s.hostId || s.hostId === me.data.firebaseUid) return;
+  const host = await playerForUid(db, s.hostId);
+  const name = me.data.name || "A player";
+  await notifyPlayer(db, host?.data, {
+    type: "session_joined",
+    title: `Player Joined! ${sportEmoji(parseSportType(s.sportType))}`,
+    body: status === "joined"
+      ? `${name} joined "${s.title || "Open Play"}"`
+      : `${name} joined the waitlist for "${s.title || "Open Play"}"`,
+    data: sessionData(sessionId, s),
   });
-});
+}
 
 // ─── leaveSession ───────────────────────────────────────
 
@@ -447,7 +558,7 @@ export const joinSession = onCall(CALLABLE_OPTS, async (req) => {
 export const leaveSession = onCall(CALLABLE_OPTS, async (req) => {
   const uid = requireUid(req);
   const db = getFirestore();
-  const sessionId = await resolveDocId(db, "playSessions", requireString(dataOf(req), "sessionId", 64));
+  const sessionId = requireString(dataOf(req), "sessionId", 64);
   return leaveSessionFor(db, sessionId, uid);
 });
 
@@ -457,10 +568,10 @@ export const leaveSession = onCall(CALLABLE_OPTS, async (req) => {
  * by leaveSession and deleteAccount.
  */
 export async function leaveSessionFor(
-  db: Firestore, sessionId: string, uid: string,
+  db: Firestore, rawSessionId: string, uid: string,
 ): Promise<{ status: "left"; promotedPlayerId?: string }> {
+  const { id: sessionId, ref, isPrivate } = await locateSession(db, rawSessionId);
   const result = await db.runTransaction(async (tx) => {
-    const ref = db.collection("playSessions").doc(sessionId);
     const snap = await tx.get(ref);
     if (!snap.exists) fail("not-found", "NOT_FOUND", "This session no longer exists.");
     const s = snap.data()!;
@@ -476,9 +587,10 @@ export async function leaveSessionFor(
     if (onWaitlist.length === 0 && attending.length === 0) {
       fail("failed-precondition", "NOT_PARTICIPANT", "You're not in this session.");
     }
+    const memberUpdate: DocumentData = isPrivate ? { memberUids: FieldValue.arrayRemove(uid) } : {};
     if (attending.length === 0) {
-      tx.update(ref, { waitlistIds: FieldValue.arrayRemove(...onWaitlist) });
-      return { status: "left" as const, session: s, promoted: null as PlayerRef | null };
+      tx.update(ref, { waitlistIds: FieldValue.arrayRemove(...onWaitlist), ...memberUpdate });
+      return { status: "left" as const, session: s, promoted: null as PlayerRef | null, me };
     }
 
     const remaining = attendees.filter((id) => !sameId(id, me.id));
@@ -491,6 +603,7 @@ export async function leaveSessionFor(
     const update: DocumentData = {
       attendeeIds: promoted ? [...remaining, promoted.id] : remaining,
       attendeeUids: uids,
+      ...memberUpdate,
     };
     if (promoted) {
       update.waitlistIds = remainingWaitlist.filter((id) => id !== promoted!.id);
@@ -498,10 +611,19 @@ export async function leaveSessionFor(
       update.waitlistIds = remainingWaitlist;
     }
     tx.update(ref, update);
-    return { status: "left" as const, session: s, promoted };
+    return { status: "left" as const, session: s, promoted, me };
   });
 
   if (result.promoted) await notifyPromoted(db, sessionId, result.session, [result.promoted]);
+  if (isPrivate && result.session.hostId) {
+    const host = await playerForUid(db, result.session.hostId);
+    await notifyPlayer(db, host?.data, {
+      type: "session_left",
+      title: "Player Left",
+      body: `${result.me.data.name || "A player"} left "${result.session.title || "Open Play"}"`,
+      data: sessionData(sessionId, result.session),
+    });
+  }
   return result.promoted
     ? { status: result.status, promotedPlayerId: result.promoted.id }
     : { status: result.status };
@@ -513,14 +635,14 @@ export async function leaveSessionFor(
 export const cancelSession = onCall(CALLABLE_OPTS, async (req) => {
   const uid = requireUid(req);
   const db = getFirestore();
-  const sessionId = await resolveDocId(db, "playSessions", requireString(dataOf(req), "sessionId", 64));
+  const sessionId = requireString(dataOf(req), "sessionId", 64);
   return cancelSessionFor(db, sessionId, uid);
 });
 
 /** Host (auth `uid`) cancels a session and attendees + waitlist are told. Shared by cancelSession and deleteAccount. */
-export async function cancelSessionFor(db: Firestore, sessionId: string, uid: string): Promise<{ status: "cancelled" }> {
+export async function cancelSessionFor(db: Firestore, rawSessionId: string, uid: string): Promise<{ status: "cancelled" }> {
+  const { id: sessionId, ref, isPrivate } = await locateSession(db, rawSessionId);
   const s = await db.runTransaction(async (tx) => {
-    const ref = db.collection("playSessions").doc(sessionId);
     const snap = await tx.get(ref);
     if (!snap.exists) fail("not-found", "NOT_FOUND", "This session no longer exists.");
     const data = snap.data()!;
@@ -529,7 +651,14 @@ export async function cancelSessionFor(db: Firestore, sessionId: string, uid: st
     if ((data.status ?? "active") !== "active") {
       fail("failed-precondition", "SESSION_CLOSED", "This session is no longer active.");
     }
-    tx.update(ref, { status: "cancelled", cancelledAt: FieldValue.serverTimestamp() });
+    const update: DocumentData = { status: "cancelled", cancelledAt: FieldValue.serverTimestamp() };
+    if (isPrivate) {
+      // The link stops working and pending invites go; members keep read access.
+      revokeInvite(db, tx, data.inviteCode);
+      update.invitedUids = [];
+      update.invitedPlayerIds = [];
+    }
+    tx.update(ref, update);
     return data;
   });
 
@@ -546,7 +675,7 @@ export async function cancelSessionFor(db: Firestore, sessionId: string, uid: st
         type: "session_cancelled",
         title: "Session Cancelled",
         body: `${sessionLabel(s)} was cancelled by the host.`,
-        data: { sessionId },
+        data: sessionData(sessionId, s),
       });
     }
   }
@@ -563,10 +692,9 @@ export async function cancelSessionFor(db: Firestore, sessionId: string, uid: st
 export const finishSession = onCall(CALLABLE_OPTS, async (req) => {
   const uid = requireUid(req);
   const db = getFirestore();
-  const sessionId = await resolveDocId(db, "playSessions", requireString(dataOf(req), "sessionId", 64));
+  const { ref } = await locateSession(db, requireString(dataOf(req), "sessionId", 64));
 
   await db.runTransaction(async (tx) => {
-    const ref = db.collection("playSessions").doc(sessionId);
     const snap = await tx.get(ref);
     if (!snap.exists) fail("not-found", "NOT_FOUND", "This session no longer exists.");
     const data = snap.data()!;
@@ -586,13 +714,16 @@ export const finishSession = onCall(CALLABLE_OPTS, async (req) => {
 export const deleteSession = onCall(CALLABLE_OPTS, async (req) => {
   const uid = requireUid(req);
   const db = getFirestore();
-  const sessionId = await resolveDocId(db, "playSessions", requireString(dataOf(req), "sessionId", 64));
+  const { id: sessionId, ref, isPrivate } = await locateSession(db, requireString(dataOf(req), "sessionId", 64));
 
   await db.runTransaction(async (tx) => {
-    const ref = db.collection("playSessions").doc(sessionId);
     const snap = await tx.get(ref);
     if (!snap.exists) return;
     if (snap.get("hostId") !== uid) fail("permission-denied", "NOT_HOST", "Only the host can delete this session.");
+    if (isPrivate) {
+      revokeInvite(db, tx, snap.get("inviteCode"));
+      tx.delete(hostStateRef(db, sessionId));
+    }
     tx.delete(ref);
   });
   return { status: "deleted" as const };

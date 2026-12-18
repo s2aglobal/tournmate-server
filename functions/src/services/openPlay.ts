@@ -1,4 +1,4 @@
-import { DocumentData, Firestore, QueryDocumentSnapshot, Timestamp, Transaction } from "firebase-admin/firestore";
+import { DocumentData, DocumentReference, Firestore, QueryDocumentSnapshot, Timestamp, Transaction } from "firebase-admin/firestore";
 
 /**
  * Open Play rules shared by the session triggers (old-app clean-up) and the
@@ -12,6 +12,40 @@ import { DocumentData, Firestore, QueryDocumentSnapshot, Timestamp, Transaction 
  * player ids), `hostId` (host auth uid), `courts` (1–4, newer sessions
  * only) and `maxPlayers` (server-set).
  */
+
+/** Public Open Play sessions (every app reads these). */
+export const PUBLIC_SESSIONS = "playSessions";
+/**
+ * Private sessions (private-open-play-design.md): members-only reads, never
+ * listed. Old apps never query this collection.
+ */
+export const PRIVATE_SESSIONS = "privateSessions";
+/** Both session collections; clash checks, host limits and jobs cover both. */
+export const SESSION_COLLECTIONS = [PUBLIC_SESSIONS, PRIVATE_SESSIONS] as const;
+
+/** Where a session lives: its doc ref, stored id and whether it is private. */
+export interface SessionLocation {
+  id: string;
+  ref: DocumentReference;
+  isPrivate: boolean;
+}
+
+/**
+ * Finds a session by id in either collection (id as given, UPPER, lower).
+ * When it is in neither, returns the public ref for `id`, so callers keep
+ * their own NOT_FOUND handling. Ids are UUIDs, unique across both.
+ */
+export async function locateSession(db: Firestore, id: string): Promise<SessionLocation> {
+  const variants = id ? [...new Set([id, id.toUpperCase(), id.toLowerCase()])] : [id];
+  for (const collection of SESSION_COLLECTIONS) {
+    for (const candidate of variants) {
+      if (!candidate) continue;
+      const ref = db.collection(collection).doc(candidate);
+      if ((await ref.get()).exists) return { id: candidate, ref, isPrivate: collection === PRIVATE_SESSIONS };
+    }
+  }
+  return { id, ref: db.collection(PUBLIC_SESSIONS).doc(id || "missing"), isPrivate: false };
+}
 
 /** Duration assumed for sessions without one (older apps allowed open-ended). */
 export const LEGACY_DURATION_MINUTES = 120;
@@ -227,8 +261,9 @@ function idVariants(playerId: string): string[] {
 /**
  * Active sessions the player is in (attendeeIds, id in either case) whose
  * window overlaps [start, end), excluding `excludeSessionId`, earliest
- * first. Pass `tx` to read inside a transaction. Needs the
- * playSessions(attendeeIds CONTAINS, date ASC) index. Use
+ * first, from both session collections. Pass `tx` to read inside a
+ * transaction. Needs the (attendeeIds CONTAINS, date ASC) index on
+ * playSessions and privateSessions. Use
  * `toClashingSession` for venue / time.
  */
 export async function findClashingSessions(
@@ -239,14 +274,18 @@ export async function findClashingSessions(
   excludeSessionId?: string | null,
   tx?: Transaction,
 ): Promise<QueryDocumentSnapshot[]> {
-  const q = db
-    .collection("playSessions")
-    .where("attendeeIds", "array-contains-any", idVariants(playerId))
-    .where("date", ">=", Timestamp.fromMillis(start.getTime() - CLASH_LOOKBACK_MS))
-    .where("date", "<", Timestamp.fromDate(end));
-  const snap = tx ? await tx.get(q) : await q.get();
+  const docs: QueryDocumentSnapshot[] = [];
+  for (const collection of SESSION_COLLECTIONS) {
+    const q = db
+      .collection(collection)
+      .where("attendeeIds", "array-contains-any", idVariants(playerId))
+      .where("date", ">=", Timestamp.fromMillis(start.getTime() - CLASH_LOOKBACK_MS))
+      .where("date", "<", Timestamp.fromDate(end));
+    const snap = tx ? await tx.get(q) : await q.get();
+    docs.push(...snap.docs);
+  }
   const window = { start, end };
-  return snap.docs
+  return docs
     .filter((doc) => {
       if (doc.id === excludeSessionId) return false;
       const data = doc.data();
@@ -257,21 +296,25 @@ export async function findClashingSessions(
 
 /**
  * Active sessions hosted by `hostUid` that haven't ended by `now` (so both
- * upcoming and running ones), earliest first. Needs the
- * playSessions(hostId ASC, date ASC) index.
+ * upcoming and running ones) in both collections, earliest first. Needs
+ * the (hostId ASC, date ASC) index on playSessions and privateSessions.
  */
 export async function findHostedActiveSessions(
   db: Firestore,
   hostUid: string,
   now: Date = new Date(),
 ): Promise<Array<ClashingSession & { createdAt?: Date }>> {
-  const snap = await db
-    .collection("playSessions")
-    .where("hostId", "==", hostUid)
-    .where("date", ">=", Timestamp.fromMillis(now.getTime() - CLASH_LOOKBACK_MS))
-    .get();
+  const docs: QueryDocumentSnapshot[] = [];
+  for (const collection of SESSION_COLLECTIONS) {
+    const snap = await db
+      .collection(collection)
+      .where("hostId", "==", hostUid)
+      .where("date", ">=", Timestamp.fromMillis(now.getTime() - CLASH_LOOKBACK_MS))
+      .get();
+    docs.push(...snap.docs);
+  }
   const out: Array<ClashingSession & { createdAt?: Date }> = [];
-  for (const doc of snap.docs) {
+  for (const doc of docs) {
     const data = doc.data();
     if (!isActiveSession(data)) continue;
     const s = toClashingSession(doc);
