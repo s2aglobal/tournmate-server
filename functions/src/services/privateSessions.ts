@@ -107,12 +107,12 @@ export function memberUidsOf(s: DocumentData): string[] {
 }
 
 /**
- * Counts one use of `key` for `subject` (a uid or `ip_<sha256>`) in a fixed
+ * Counts `amount` uses (default 1) of `key` for `subject` (a uid or `ip_<sha256>`) in a fixed
  * window and fails RATE_LIMITED past `limit`. Runs in its own transaction
  * on the server-only `rateLimits/{subject}` doc.
  */
 export async function countRate(
-  db: Firestore, subject: string, key: string, limit: number, windowMs: number, message: string,
+  db: Firestore, subject: string, key: string, limit: number, windowMs: number, message: string, amount = 1,
 ): Promise<void> {
   const ref = db.collection(RATE_LIMITS).doc(subject);
   await db.runTransaction(async (tx) => {
@@ -120,7 +120,7 @@ export async function countRate(
     const cur = snap.get(key) as { windowStart?: Timestamp; count?: number } | undefined;
     const now = Date.now();
     const fresh = !cur?.windowStart || now - cur.windowStart.toMillis() >= windowMs;
-    const count = fresh ? 1 : (cur?.count ?? 0) + 1;
+    const count = (fresh ? 0 : (cur?.count ?? 0)) + amount;
     if (count > limit) fail("resource-exhausted", "RATE_LIMITED", message);
     tx.set(ref, { [key]: { windowStart: fresh ? Timestamp.fromMillis(now) : cur!.windowStart, count } }, { merge: true });
   });

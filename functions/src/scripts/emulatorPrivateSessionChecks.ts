@@ -15,7 +15,7 @@
  */
 
 import { initializeApp, getApps } from "firebase-admin/app";
-import { DocumentData, Firestore, Timestamp, getFirestore } from "firebase-admin/firestore";
+import { DocumentData, FieldValue, Firestore, Timestamp, getFirestore } from "firebase-admin/firestore";
 
 const projectId = process.env.GCLOUD_PROJECT || process.env.GOOGLE_CLOUD_PROJECT || "";
 if (!process.env.FIRESTORE_EMULATOR_HOST || !projectId.startsWith("demo-")) {
@@ -148,7 +148,7 @@ async function main(): Promise<void> {
     JSON.stringify(pv));
   check("preview hides notes, cost, address and attendees",
     pv && !("notes" in pv) && !("costPerPerson" in pv) && !("venueAddress" in pv) && !("attendeeIds" in pv));
-  check("preview city from the address", pv?.venueCity === "TX 78701", pv?.venueCity);
+  check("preview city from the address", pv?.venueCity === "Austin", pv?.venueCity);
   const pvLink = await ok("previewInvite takes a pasted link", priv.previewInvite, U(2),
     { code: `Join me! https://www.tournmate.com/invite/${code}` });
   check("memberState none for a stranger", pvLink?.memberState === "none");
@@ -266,9 +266,21 @@ async function main(): Promise<void> {
   const cxDoc = await get(db, "privateSessions", cx?.sessionId);
   check("cancelled, invites cleared, members kept", cxDoc?.status === "cancelled" && cxDoc?.invitedUids.length === 0
     && cxDoc?.memberUids.includes(U(7)));
-  await bad("cancelled session's link is reset", priv.previewInvite, null, { code: cx?.inviteCode }, "INVITE_RESET");
+  const cxPreview = await ok("cancelled session's link still previews", priv.previewInvite, null, { code: cx?.inviteCode });
+  check("preview says cancelled, not reset", cxPreview?.status === "cancelled");
+  await bad("cancelled session's link can't join", priv.joinByInvite, U(8), { code: cx?.inviteCode }, "SESSION_CLOSED");
   check("cancel notice is private", (await notes(db, U(7), "session_cancelled")).some((n) => n.visibility === "private"));
   await bad("can't reset a cancelled session", priv.resetInviteLink, U(5), { sessionId: cx?.sessionId }, "SESSION_CLOSED");
+
+  // ── Daily invite cap (checked before writing) ──
+  const beforeCap = ((await get(db, "privateSessions", sid))?.invitedUids ?? []).length;
+  await db.collection("rateLimits").doc(U(1)).set(
+    { invitePlayers: { windowStart: Timestamp.now(), count: svc.INVITES_PER_DAY } }, { merge: true });
+  await bad("invites over the daily cap are refused", priv.invitePlayers, U(1),
+    { sessionId: sid, playerIds: [P(3)] }, "RATE_LIMITED");
+  check("nothing written over the cap",
+    ((await get(db, "privateSessions", sid))?.invitedUids ?? []).length === beforeCap);
+  await db.collection("rateLimits").doc(U(1)).set({ invitePlayers: FieldValue.delete() }, { merge: true });
 
   // ── Delete ──
   const del = await ok("private session to delete", openPlay.createSession, U(6),
@@ -298,6 +310,9 @@ async function main(): Promise<void> {
 
   // ── Code parsing + rate limits ──
   check("normalize maps O→0 and I/L→1", svc.normalizeInviteCode("oiL23-45678") === "01123" + "45678");
+  check("city from US address", priv.cityOf("100 Congress Ave, Austin, TX 78701, USA") === "Austin");
+  check("city from Indian address", priv.cityOf("Road 5, Madhapur, Hyderabad, Telangana 500081, India") === "Hyderabad");
+  check("city from short address", priv.cityOf("Austin Badminton Club") === "");
   check("normalize rejects junk", svc.normalizeInviteCode("hello") === null && svc.normalizeInviteCode("UUUUUUUUUU") === null);
   for (let i = 1; i <= 10; i++) {
     await bad(`bad code ${i} is INVITE_INVALID`, priv.previewInvite, null, { code: "ZZZZZZZZZZ" }, "INVITE_INVALID", "10.9.9.9");

@@ -32,11 +32,17 @@ const INVALID_MESSAGE = "That invite code doesn't match a session. Check it and 
 interface ResolvedInvite {
   code: string;
   sessionId: string;
+  /** The code was revoked (reset, cancel or delete). */
+  revoked: boolean;
 }
+
+const CANCELLED_MESSAGE = "The host cancelled this session.";
 
 /**
  * Looks up an invite code (rate-limited per caller). Unknown codes count
- * toward a stricter failed-code limit so codes can't be guessed.
+ * toward a stricter failed-code limit so codes can't be guessed. A revoked
+ * code is returned with `revoked: true`; callers turn it into INVITE_RESET,
+ * or "cancelled" when the session itself was cancelled.
  */
 async function resolveInvite(db: Firestore, raw: unknown, subject: string): Promise<ResolvedInvite> {
   if (await overRate(db, subject, "badInviteCode", BAD_CODES_LIMIT, BAD_CODES_WINDOW_MS)) {
@@ -49,8 +55,7 @@ async function resolveInvite(db: Firestore, raw: unknown, subject: string): Prom
     await countRate(db, subject, "badInviteCode", BAD_CODES_LIMIT + 1, BAD_CODES_WINDOW_MS, RATE_MESSAGE);
     fail("not-found", "INVITE_INVALID", INVALID_MESSAGE);
   }
-  if (snap.get("revokedAt")) fail("failed-precondition", "INVITE_RESET", RESET_MESSAGE);
-  return { code, sessionId: snap.get("sessionId") as string };
+  return { code, sessionId: snap.get("sessionId") as string, revoked: Boolean(snap.get("revokedAt")) };
 }
 
 type MemberState = "none" | "invited" | "joined" | "waitlisted" | "host" | "removed";
@@ -65,6 +70,20 @@ function memberStateOf(s: DocumentData, uid: string | null, me: PlayerRef | null
   return "none";
 }
 
+/**
+ * City from a one-line address: "1 Main St, Austin, TX 78701, USA" -> "Austin".
+ * Drops a trailing country (no digits), then takes the part before the
+ * "state + postcode" part. Empty when there's nothing sensible.
+ */
+export function cityOf(address: unknown): string {
+  if (typeof address !== "string") return "";
+  const parts = address.split(",").map((x) => x.trim()).filter(Boolean);
+  if (parts.length > 2 && !/\d/.test(parts[parts.length - 1])) parts.pop();
+  if (parts.length < 2) return "";
+  const city = parts[parts.length - 2];
+  return /\d/.test(city) ? "" : city;
+}
+
 /** Session fields safe to show anyone holding the link: no attendee names, address, notes or cost. */
 async function previewOf(db: Firestore, sessionId: string, s: DocumentData, memberState: MemberState): Promise<Data> {
   const host = await playerForUid(db, s.hostId);
@@ -72,9 +91,7 @@ async function previewOf(db: Firestore, sessionId: string, s: DocumentData, memb
   const attendees = stringIds(s.attendeeIds).length;
   const start = sessionWindow(s).start;
   const sport = parseSportType(s.sportType ?? "badminton");
-  const venueCity = typeof s.venueAddress === "string"
-    ? (s.venueAddress.split(",").map((x: string) => x.trim()).filter(Boolean).slice(-2, -1)[0] ?? "")
-    : "";
+  const venueCity = cityOf(s.venueAddress);
   return {
     sessionId,
     sport,
@@ -115,11 +132,16 @@ export const previewInvite = onCall(CALLABLE_OPTS, async (req) => {
   const uid = req.auth?.uid ?? null;
   const db = getFirestore();
   const subject = rateSubject(uid, req.rawRequest?.ip);
-  const { code, sessionId } = await resolveInvite(db, dataOf(req).code, subject);
+  const { code, sessionId, revoked } = await resolveInvite(db, dataOf(req).code, subject);
   const snap = await db.collection(PRIVATE_SESSIONS).doc(sessionId).get();
-  if (!snap.exists) fail("not-found", "INVITE_INVALID", INVALID_MESSAGE);
+  if (!snap.exists) {
+    fail(revoked ? "failed-precondition" : "not-found", revoked ? "INVITE_RESET" : "INVITE_INVALID",
+      revoked ? RESET_MESSAGE : INVALID_MESSAGE);
+  }
   const s = snap.data()!;
-  if (s.inviteCode !== code) fail("failed-precondition", "INVITE_RESET", RESET_MESSAGE);
+  // A cancelled session revokes its code: show "cancelled", not "link reset".
+  const cancelled = s.status === "cancelled" && s.inviteCode === code;
+  if ((revoked && !cancelled) || s.inviteCode !== code) fail("failed-precondition", "INVITE_RESET", RESET_MESSAGE);
   const me = uid ? await playerForUid(db, uid) : null;
   const removed = uid ? await removedUidsOf(db, sessionId) : [];
   return previewOf(db, sessionId, s, memberStateOf(s, uid, me, removed));
@@ -135,7 +157,7 @@ export const previewInvite = onCall(CALLABLE_OPTS, async (req) => {
 export const joinByInvite = onCall(CALLABLE_OPTS, async (req) => {
   const uid = requireUid(req);
   const db = getFirestore();
-  const { code, sessionId } = await resolveInvite(db, dataOf(req).code, uid);
+  const { code, sessionId, revoked } = await resolveInvite(db, dataOf(req).code, uid);
   const ref = db.collection(PRIVATE_SESSIONS).doc(sessionId);
 
   const result = await db.runTransaction(async (tx) => {
@@ -143,6 +165,8 @@ export const joinByInvite = onCall(CALLABLE_OPTS, async (req) => {
     if (!snap.exists) fail("not-found", "INVITE_INVALID", INVALID_MESSAGE);
     const s = snap.data()!;
     if (s.inviteCode !== code) fail("failed-precondition", "INVITE_RESET", RESET_MESSAGE);
+    if (s.status === "cancelled") fail("failed-precondition", "SESSION_CLOSED", CANCELLED_MESSAGE);
+    if (revoked) fail("failed-precondition", "INVITE_RESET", RESET_MESSAGE);
     const me = await requirePlayer(db, uid, tx);
     const state = await tx.get(hostStateRef(db, sessionId));
     if (stringIds(state.get("removedUids")).includes(uid)) {
@@ -233,6 +257,12 @@ export const invitePlayers = onCall(CALLABLE_OPTS, async (req) => {
     candidates.push(p);
   }
 
+  // Daily cap per host (INVITES_PER_DAY), checked before anything is written.
+  if (candidates.length > 0) {
+    await countRate(db, uid, "invitePlayers", INVITES_PER_DAY, DAY_MS,
+      "You've sent a lot of invites today. Try again tomorrow.", candidates.length);
+  }
+
   const result = await db.runTransaction(async (tx) => {
     const snap = await tx.get(ref);
     if (!snap.exists) fail("not-found", "NOT_FOUND", "This session no longer exists.");
@@ -270,10 +300,6 @@ export const invitePlayers = onCall(CALLABLE_OPTS, async (req) => {
     return { invited, session: s };
   });
 
-  if (result.invited.length > 0) {
-    await countRate(db, uid, "invitePlayers", INVITES_PER_DAY, DAY_MS, "You've sent a lot of invites today. Try again tomorrow.")
-      .catch(() => undefined);
-  }
   const host = await playerForUid(db, uid);
   const s = result.session;
   const sport = parseSportType(s.sportType ?? "badminton");
