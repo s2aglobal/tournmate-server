@@ -582,6 +582,14 @@ service cloud.firestore {
       allow read, write: if false;
     }
 
+    // ─── My Family (family-design.md §9) ───────────────
+    // Kid profiles: written by the family callables only. The parent reads
+    // with `where managedByUid == uid`; nobody else can read them.
+    match /familyMembers/{kidId} {
+      allow read: if isAuthenticated() && resource.data.managedByUid == request.auth.uid;
+      allow write: if false;
+    }
+
     match /playSessions/{sessionId} {
       allow read: if true;
 

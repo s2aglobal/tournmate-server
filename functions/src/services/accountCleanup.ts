@@ -6,6 +6,7 @@ import { cancelSessionFor, leaveSessionFor } from "../callables/openPlay";
 import { deletePhotoFiles } from "./profilePhotos";
 import { PLAYER_PRIVATE } from "./playerPrivate";
 import { deleteMcpDataForUser } from "../mcp/accountData";
+import { FAMILY_MEMBERS, removeKidData } from "./family";
 
 /*
  * Removes what a deleted account leaves behind (deleteAccount callable and
@@ -15,6 +16,7 @@ import { deleteMcpDataForUser } from "../mcp/accountData";
  *    promoted and told)
  *  - tournaments not started and not drawn: solo registrations (and any
  *    team-entry lock) are deleted; as someone's partner they are taken off
+ *  - kid profiles the account manages (My Family): stub + family doc
  *  - inbox notifications
  *  - profile photo files (`profilePhotos/{uid}/`)
  *  - the player doc and its owner-only playerPrivate doc (contact data, DOB,
@@ -34,6 +36,7 @@ export interface CleanupSummary {
   photosDeleted: number;
   privateDeleted: number;
   mcpDeleted: number;
+  kidsDeleted: number;
 }
 
 function idVariants(id: string): string[] {
@@ -64,7 +67,7 @@ export async function cleanupAccount(db: Firestore, uid: string): Promise<Cleanu
   const summary: CleanupSummary = {
     playerDeleted: false, sessionsLeft: 0, sessionsCancelled: 0,
     registrationsDeleted: 0, partnerCleared: 0, notificationsDeleted: 0, photosDeleted: 0,
-    privateDeleted: 0, mcpDeleted: 0,
+    privateDeleted: 0, mcpDeleted: 0, kidsDeleted: 0,
   };
   const me = await playerForUid(db, uid);
 
@@ -121,6 +124,16 @@ export async function cleanupAccount(db: Firestore, uid: string): Promise<Cleanu
       if (!(await tournamentOpen(db, doc.get("tournamentId"), open))) continue;
       await doc.ref.update({ partnerId: FieldValue.delete(), memberUids: FieldValue.arrayRemove(uid) });
       summary.partnerCleared++;
+    }
+  }
+
+  // My Family: kid profiles this account manages go with it.
+  for (const kid of (await db.collection(FAMILY_MEMBERS).where("managedByUid", "==", uid).get()).docs) {
+    try {
+      await removeKidData(db, kid.id);
+      summary.kidsDeleted++;
+    } catch (err) {
+      logger.warn(`cleanupAccount: kid ${kid.id} for ${uid}`, err);
     }
   }
 

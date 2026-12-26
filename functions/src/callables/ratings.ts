@@ -4,6 +4,7 @@ import { getFirestore, Timestamp } from "firebase-admin/firestore";
 import { fail } from "./errors";
 import { CALLABLE_OPTS, dataOf, optionalString, requirePlayer, requireString, requireUid } from "./shared";
 import { playerById } from "../services/identity";
+import { isJunior } from "../services/family";
 import { ratingTextProblem, textModerator } from "../services/ratingText";
 import {
   deleteOwnRating, RATING_AUTHORS, RATING_DAILY_LIMIT, RATING_MAX_COMMENT, RATING_REPORTS, REPORT_DAILY_LIMIT,
@@ -47,6 +48,7 @@ export const ratePlayer = onCall(CALLABLE_OPTS, async (req) => {
   const target = await playerById(db, playerId);
   if (!target) fail("not-found", "NOT_FOUND", "That player no longer exists.");
   if (target.id === me.id) fail("failed-precondition", "SELF_RATING", "You can't rate yourself.");
+  if (isJunior(target.data)) fail("failed-precondition", "RATING_NOT_ALLOWED", "Junior players can't be reviewed.");
 
   if (comment) {
     let verdict: "pass" | "reject";
