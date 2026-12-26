@@ -7,6 +7,7 @@ import { deletePhotoFiles } from "./profilePhotos";
 import { PLAYER_PRIVATE } from "./playerPrivate";
 import { deleteMcpDataForUser } from "../mcp/accountData";
 import { FAMILY_MEMBERS, removeKidData } from "./family";
+import { deleteProgressFor } from "./familyProgress";
 
 /*
  * Removes what a deleted account leaves behind (deleteAccount callable and
@@ -16,7 +17,8 @@ import { FAMILY_MEMBERS, removeKidData } from "./family";
  *    promoted and told)
  *  - tournaments not started and not drawn: solo registrations (and any
  *    team-entry lock) are deleted; as someone's partner they are taken off
- *  - kid profiles the account manages (My Family): stub + family doc
+ *  - kid profiles the account manages (My Family): stub + family doc,
+ *    and every activity log / progress doc the account owns
  *  - inbox notifications
  *  - profile photo files (`profilePhotos/{uid}/`)
  *  - the player doc and its owner-only playerPrivate doc (contact data, DOB,
@@ -37,6 +39,7 @@ export interface CleanupSummary {
   privateDeleted: number;
   mcpDeleted: number;
   kidsDeleted: number;
+  activityDeleted: number;
 }
 
 function idVariants(id: string): string[] {
@@ -67,7 +70,7 @@ export async function cleanupAccount(db: Firestore, uid: string): Promise<Cleanu
   const summary: CleanupSummary = {
     playerDeleted: false, sessionsLeft: 0, sessionsCancelled: 0,
     registrationsDeleted: 0, partnerCleared: 0, notificationsDeleted: 0, photosDeleted: 0,
-    privateDeleted: 0, mcpDeleted: 0, kidsDeleted: 0,
+    privateDeleted: 0, mcpDeleted: 0, kidsDeleted: 0, activityDeleted: 0,
   };
   const me = await playerForUid(db, uid);
 
@@ -136,6 +139,9 @@ export async function cleanupAccount(db: Firestore, uid: string): Promise<Cleanu
       logger.warn(`cleanupAccount: kid ${kid.id} for ${uid}`, err);
     }
   }
+
+  // "We played today" logs and progress this account owns (its own and any left over).
+  summary.activityDeleted = await deleteProgressFor(db, "ownerUid", uid);
 
   // Inbox.
   for (;;) {

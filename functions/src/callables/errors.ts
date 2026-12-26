@@ -62,6 +62,8 @@ export type FailReason =
   | "NOT_YOUR_KID"
   | "AGE_LOCKED"
   | "RATING_NOT_ALLOWED"
+  | "UNKNOWN_METRIC"
+  | "VALUE_OUT_OF_RANGE"
   | "INVALID_ARGUMENT";
 
 /**

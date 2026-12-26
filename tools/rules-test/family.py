@@ -63,5 +63,17 @@ expect(set_doc("players/KID00000-0000-0000-0000-000000000002", "parent", {**stub
        "can't create a stub for another uid")
 expect(delete(f"players/{KID}", "parent"), 403, "parent can't delete the stub directly")
 
+# activityLogs / familyProgress: owner read with filter, no client writes
+for coll, doc in [("activityLogs", "LOG1"), ("familyProgress", "PROG1")]:
+    expect(set_doc(f"{coll}/{doc}", "owner", {"ownerUid": "parent", "playerId": KID, "sport": "badminton"}), 200, f"seed {coll}")
+    expect(get(f"{coll}/{doc}", None), 403, f"signed out can't read {coll}")
+    expect(get(f"{coll}/{doc}", "stranger"), 403, f"another user can't read {coll}")
+    expect(get(f"{coll}/{doc}", "parent"), 200, f"owner reads {coll}")
+    expect(run_query("parent", coll, "ownerUid", "parent"), (200, [doc]), f"owner's ownerUid query on {coll} allowed")
+    expect(run_query("parent", coll)[0], 403, f"unfiltered list of {coll} denied")
+    expect(run_query("stranger", coll, "ownerUid", "parent")[0], 403, f"querying another owner's {coll} denied")
+    expect(merge(f"{coll}/{doc}", "parent", {"sessions": 99}), 403, f"owner can't write {coll} directly")
+    expect(set_doc(f"{coll}/NEW", "parent", {"ownerUid": "parent"}), 403, f"owner can't create {coll}")
+
 print(f"\n{'FAILURES: ' + str(failures) if failures else 'All rules checks passed'} [phase {PHASE}]")
 raise SystemExit(1 if failures else 0)

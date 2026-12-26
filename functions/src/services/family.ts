@@ -3,6 +3,7 @@ import { DocumentData, Firestore, Timestamp, Transaction } from "firebase-admin/
 import { fail } from "../callables/errors";
 import { PlayerRef, canonicalPlayerId, playerById, playerForUid, sameId } from "./identity";
 import { dobFor } from "./playerPrivate";
+import { deleteProgressFor } from "./familyProgress";
 
 /*
  * My Family (tournmate-docs/designs/family/family-design.md §8, adjusted by
@@ -186,12 +187,13 @@ export async function accountUidFor(
 }
 
 /**
- * Deletes everything a kid profile owns: the family doc and the public
- * stub. Later slices add sessions, entries, logs and progress here.
+ * Deletes everything a kid profile owns: activity logs, progress, the
+ * family doc and the public stub. Later slices add sessions and entries.
  * Shared with cleanupAccount (a parent deleting their account).
  */
 export async function removeKidData(db: Firestore, kidId: string): Promise<void> {
   const id = canonicalPlayerId(kidId);
+  await deleteProgressFor(db, "playerId", id);
   const batch = db.batch();
   batch.delete(db.collection("players").doc(id));
   batch.delete(db.collection(FAMILY_MEMBERS).doc(id));

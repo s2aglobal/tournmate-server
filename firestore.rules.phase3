@@ -617,6 +617,16 @@ service cloud.firestore {
       allow read: if isAuthenticated() && resource.data.managedByUid == request.auth.uid;
       allow write: if false;
     }
+    // "We played today": logs and derived progress for Me and my kids.
+    // Read with `where ownerUid == uid`; written by the callables only.
+    match /activityLogs/{logId} {
+      allow read: if isAuthenticated() && resource.data.ownerUid == request.auth.uid;
+      allow write: if false;
+    }
+    match /familyProgress/{docId} {
+      allow read: if isAuthenticated() && resource.data.ownerUid == request.auth.uid;
+      allow write: if false;
+    }
 
     match /playSessions/{sessionId} {
       allow read: if true;

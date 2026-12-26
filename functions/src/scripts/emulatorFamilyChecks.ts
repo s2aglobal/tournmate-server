@@ -27,6 +27,9 @@ const family = require("../callables/family") as typeof import("../callables/fam
 const svc = require("../services/family") as typeof import("../services/family");
 const ratings = require("../callables/ratings") as typeof import("../callables/ratings");
 const cleanup = require("../services/accountCleanup") as typeof import("../services/accountCleanup");
+const activity = require("../callables/familyActivity") as typeof import("../callables/familyActivity");
+const prog = require("../services/familyProgress") as typeof import("../services/familyProgress");
+const packs = require("../config/familySports") as typeof import("../config/familySports");
 
 let failures = 0;
 let passes = 0;
@@ -77,7 +80,7 @@ const YEAR = new Date().getUTCFullYear();
 const dobYearsAgo = (years: number) => Timestamp.fromDate(new Date(Date.UTC(YEAR - years, 0, 1)));
 
 async function clear(db: Firestore): Promise<void> {
-  for (const c of ["players", "playerPrivate", "familyMembers", "notifications", "rateLimits", "config", "ratings"]) {
+  for (const c of ["players", "playerPrivate", "familyMembers", "activityLogs", "familyProgress", "notifications", "rateLimits", "config", "ratings"]) {
     for (const d of (await db.collection(c).get()).docs) await d.ref.delete();
   }
 }
@@ -188,10 +191,148 @@ async function main(): Promise<void> {
   // ── ratePlayer refuses juniors ──
   await bad("can't review a junior", ratings.ratePlayer, U(2), { playerId: mayaId, stars: 5 }, "RATING_NOT_ALLOWED");
 
+
+  // ── We played today: pure helpers ──
+  check("weekOf a Sunday is the Monday before", prog.weekOf("2026-12-27") === "2026-12-21");
+  check("weekOf a Monday is itself", prog.weekOf("2026-12-21") === "2026-12-21");
+  check("weekOf across the year end", prog.weekOf("2027-01-01") === "2026-12-28");
+  const st = prog.streaks(["2026-12-01", "2026-12-08", "2026-12-15", "2026-11-01"], "2026-12-20");
+  check("3-week run alive in the same week", st.current === 3 && st.best === 3, JSON.stringify(st));
+  check("run still alive the week after", prog.streaks(["2026-12-15"], "2026-12-22").current === 1);
+  check("run broken after a missed week", prog.streaks(["2026-12-15"], "2026-12-29").current === 0);
+  check("invalid dates rejected", Number.isNaN(prog.dayMs("2026-02-30")) && Number.isNaN(prog.dayMs("26-1-1")));
+  check("bundled packs parse", packs.parseFamilySports(packs.DEFAULT_FAMILY_SPORTS) !== null);
+  const merged = packs.packFor(packs.DEFAULT_FAMILY_SPORTS, "badminton");
+  check("badminton pack merges generic milestones", merged.milestones.some((m) => m.id === "first_play") &&
+    merged.milestones.some((m) => m.id === "rally_10"));
+  check("unknown sport uses the generic pack", packs.packFor(packs.DEFAULT_FAMILY_SPORTS, "table_tennis").headline === null);
+  check("unknown metric types and kinds are skipped", (() => {
+    const cfg = packs.parseFamilySports({ ...packs.DEFAULT_FAMILY_SPORTS, generic: { ...packs.DEFAULT_FAMILY_SPORTS.generic,
+      metrics: [...packs.DEFAULT_FAMILY_SPORTS.generic.metrics, { id: "x", type: "hologram", label: "X" }],
+      milestones: [...packs.DEFAULT_FAMILY_SPORTS.generic.milestones, { id: "y", title: "Y", icon: "i", rule: { kind: "moon", gte: 1 } }] } });
+    return !!cfg && !cfg.generic.metrics.some((m) => m.id === "x") && !cfg.generic.milestones.some((m) => m.id === "y");
+  })());
+
+  // ── logActivity ──
+  const day = (back: number) => new Date(Date.now() - back * 24 * 3600_000).toISOString().slice(0, 10);
+  const today = day(0);
+  const logBase = { sport: "badminton", timeZone: "UTC", playedOn: today };
+  await bad("bad time zone", activity.logActivity, U(1), { ...logBase, forPlayerIds: [P(1)], timeZone: "Mars/Base" }, "INVALID_ARGUMENT");
+  await bad("future date", activity.logActivity, U(1), { ...logBase, forPlayerIds: [P(1)], playedOn: day(-2) }, "INVALID_ARGUMENT");
+  await bad("15 days back", activity.logActivity, U(1), { ...logBase, forPlayerIds: [P(1)], playedOn: day(15) }, "INVALID_ARGUMENT");
+  await bad("no people", activity.logActivity, U(1), { ...logBase, forPlayerIds: [] }, "INVALID_ARGUMENT");
+  await bad("someone else's kid", activity.logActivity, U(2), { ...logBase, forPlayerIds: [mayaId] }, "NOT_YOUR_KID");
+  await bad("unknown metric", activity.logActivity, U(1),
+    { ...logBase, forPlayerIds: [mayaId], entries: [{ metricId: "dink_rally", value: 3 }] }, "UNKNOWN_METRIC");
+  await bad("value out of range", activity.logActivity, U(1),
+    { ...logBase, forPlayerIds: [mayaId], entries: [{ metricId: "rally_longest", value: 501 }] }, "VALUE_OUT_OF_RANGE");
+  await bad("ratio above attempts", activity.logActivity, U(1),
+    { ...logBase, forPlayerIds: [mayaId], entries: [{ metricId: "serve_short", value: 11, attempts: 10 }] }, "VALUE_OUT_OF_RANGE");
+  await bad("minutes out of range", activity.logActivity, U(1), { ...logBase, forPlayerIds: [mayaId], minutes: 0 }, "VALUE_OUT_OF_RANGE");
+
+  const two = await ok("one tap for Me and Maya", activity.logActivity, U(1), { ...logBase, playedOn: day(14), forPlayerIds: [P(1), mayaId] });
+  check("two results", two?.results?.length === 2);
+  check("first game badge on the first log", two?.results?.[1]?.newMilestones?.includes("first_play"), JSON.stringify(two?.results?.[1]));
+  const meLog = await get(db, "activityLogs", `${P(1)}_badminton_${day(14)}`);
+  check("Me's log owned by me with no entries", meLog?.ownerUid === U(1) && meLog?.entries?.length === 0 && meLog?.source === "quick");
+
+  await ok("Maya 7 days ago: rally 5", activity.logActivity, U(1),
+    { ...logBase, playedOn: day(7), forPlayerIds: [mayaId], entries: [{ metricId: "rally_longest", value: 5 }] });
+  const r1 = await ok("Maya today: rally 8, 20 min", activity.logActivity, U(1),
+    { ...logBase, forPlayerIds: [mayaId], entries: [{ metricId: "rally_longest", value: 8 }, { metricId: "serve_short", value: 6, attempts: 10 }], minutes: 20 });
+  check("3 weeks in a row", r1?.results?.[0]?.streakWeeks === 3, JSON.stringify(r1?.results?.[0]));
+  check("weeks_3 badge", r1?.results?.[0]?.newMilestones?.includes("weeks_3"));
+  check("new best for rally", r1?.results?.[0]?.newBests?.includes("rally_longest"));
+  const r2 = await ok("Maya today again: rally 12, 10 min (same day merges)", activity.logActivity, U(1),
+    { ...logBase, forPlayerIds: [mayaId.toLowerCase()], entries: [{ metricId: "rally_longest", value: 12 }], minutes: 10, note: "Great day" });
+  check("same day doesn't add a session", r2?.results?.[0]?.sessions === 3, String(r2?.results?.[0]?.sessions));
+  check("rally_10 badge", r2?.results?.[0]?.newMilestones?.includes("rally_10"));
+  const mayaToday = await get(db, "activityLogs", `${mayaId}_badminton_${today}`);
+  const rally = mayaToday?.entries?.find((e: DocumentData) => e.metricId === "rally_longest");
+  check("merge keeps the best rally", rally?.value === 12);
+  check("merge keeps the serves from the first log", mayaToday?.entries?.some((e: DocumentData) => e.metricId === "serve_short"));
+  check("minutes are max not sum", mayaToday?.minutes === 20);
+  const retry = await ok("retry the same call", activity.logActivity, U(1),
+    { ...logBase, forPlayerIds: [mayaId], entries: [{ metricId: "rally_longest", value: 12 }], minutes: 10 });
+  check("retry: no new badge, no new best, same sessions",
+    retry?.results?.[0]?.newMilestones?.length === 0 && retry?.results?.[0]?.newBests?.length === 0 && retry?.results?.[0]?.sessions === 3);
+
+  const progress = await get(db, "familyProgress", `${mayaId}_badminton`);
+  check("progress owned by the parent", progress?.ownerUid === U(1) && progress?.playerId === mayaId);
+  check("best rally 12 from today", progress?.personalBests?.rally_longest?.value === 12 && progress?.personalBests?.rally_longest?.playedOn === today);
+  check("best minutes 20", progress?.personalBests?.minutes?.value === 20);
+  check("week summary 5 to 12", progress?.weekSummary?.rally_longest?.from === 5 && progress?.weekSummary?.rally_longest?.to === 12,
+    JSON.stringify(progress?.weekSummary));
+  const firstPlayAt = progress?.milestones?.first_play?.at?.toMillis?.();
+
+  // ── generic sport ──
+  const tt = await ok("table tennis one tap (generic pack)", activity.logActivity, U(1),
+    { ...logBase, sport: "table_tennis", forPlayerIds: [mayaId] });
+  check("generic sport gets first game", tt?.results?.[0]?.newMilestones?.includes("first_play"));
+  await bad("generic sport has no rally metric", activity.logActivity, U(1),
+    { ...logBase, sport: "table_tennis", forPlayerIds: [mayaId], entries: [{ metricId: "rally_longest", value: 3 }] }, "UNKNOWN_METRIC");
+
+  // ── setGoal ──
+  await bad("goal at or below the best", activity.setGoal, U(1),
+    { playerId: mayaId, sport: "badminton", metricId: "rally_longest", target: 12 }, "VALUE_OUT_OF_RANGE");
+  await bad("goal on someone else's kid", activity.setGoal, U(2),
+    { playerId: mayaId, sport: "badminton", metricId: "rally_longest", target: 20 }, "NOT_YOUR_KID");
+  await bad("goal on an unknown metric", activity.setGoal, U(1),
+    { playerId: mayaId, sport: "badminton", metricId: "dink_rally", target: 20 }, "UNKNOWN_METRIC");
+  await ok("goal: rally 20", activity.setGoal, U(1), { playerId: mayaId, sport: "badminton", metricId: "rally_longest", target: 20 });
+  const reach = await ok("Maya yesterday: rally 21", activity.logActivity, U(1),
+    { ...logBase, playedOn: day(1), forPlayerIds: [mayaId], entries: [{ metricId: "rally_longest", value: 21 }] });
+  check("goal reached reported once", reach?.results?.[0]?.goalReached === true);
+  const again = await ok("another log after the goal", activity.logActivity, U(1), { ...logBase, playedOn: day(2), forPlayerIds: [mayaId] });
+  check("goal not reported twice", again?.results?.[0]?.goalReached === false);
+  await ok("Me sets a goal with no logs in that sport", activity.setGoal, U(1),
+    { playerId: P(1), sport: "pickleball", metricId: "dink_rally", target: 10 });
+  check("progress doc created for the goal", (await get(db, "familyProgress", `${P(1)}_pickleball`))?.goal?.target === 10);
+  await ok("clear Me's goal", activity.setGoal, U(1), { playerId: P(1), sport: "pickleball", target: null });
+
+  // ── editActivity / deleteActivity ──
+  const yLog = `${mayaId}_badminton_${day(1)}`;
+  await bad("someone else can't edit the log", activity.editActivity, U(2), { logId: yLog, entries: [] }, "NOT_FOUND");
+  await ok("edit yesterday down to rally 3", activity.editActivity, U(1), { logId: yLog, entries: [{ metricId: "rally_longest", value: 3 }] });
+  const p2 = await get(db, "familyProgress", `${mayaId}_badminton`);
+  check("best moves back to 12", p2?.personalBests?.rally_longest?.value === 12);
+  check("goal un-reached after the correction", !p2?.goal?.reachedAt);
+  check("milestone dates kept on recompute", p2?.milestones?.first_play?.at?.toMillis?.() === firstPlayAt);
+  await ok("edit today down to rally 4", activity.editActivity, U(1),
+    { logId: `${mayaId}_badminton_${today}`, entries: [{ metricId: "rally_longest", value: 4 }], minutes: 0, note: "" });
+  const p3 = await get(db, "familyProgress", `${mayaId}_badminton`);
+  check("rally_10 removed silently when no log qualifies", p3?.milestones?.rally_10 === undefined, JSON.stringify(Object.keys(p3?.milestones ?? {})));
+  check("minutes best gone after clearing", p3?.personalBests?.minutes === undefined);
+  const edited = await get(db, "activityLogs", `${mayaId}_badminton_${today}`);
+  check("note and minutes cleared", edited?.note === undefined && edited?.minutes === undefined);
+  const del = await ok("delete the 14-days-ago log", activity.deleteActivity, U(1), { logId: `${mayaId}_badminton_${day(14)}` });
+  check("sessions drop after delete", del?.sessions === 4, String(del?.sessions));
+  await bad("deleting twice", activity.deleteActivity, U(1), { logId: `${mayaId}_badminton_${day(14)}` }, "NOT_FOUND");
+
+  // ── config override ──
+  await db.collection("config").doc("familySports").set({ ...packs.DEFAULT_FAMILY_SPORTS, sports: {
+    ...packs.DEFAULT_FAMILY_SPORTS.sports,
+    table_tennis: { packVersion: 1, headline: "rally_longest", milestones: [],
+      metrics: [{ id: "rally_longest", type: "count", label: "Longest rally", min: 0, max: 300 }] } } });
+  await ok("new sport pack from config only", activity.logActivity, U(1),
+    { ...logBase, sport: "table_tennis", forPlayerIds: [mayaId], entries: [{ metricId: "rally_longest", value: 7 }] });
+  await db.collection("config").doc("familySports").set({ schemaVersion: 99 });
+  await ok("malformed config falls back to the bundled packs", activity.logActivity, U(1),
+    { ...logBase, forPlayerIds: [mayaId], entries: [{ metricId: "rally_longest", value: 6 }] });
+  await db.collection("config").doc("familySports").delete();
+
+  // Leo's logs (removed below).
+  await ok("log for Leo", activity.logActivity, U(1), { ...logBase, forPlayerIds: [leoId] });
+
   // ── removeKid ──
   await bad("other parent can't remove Leo", family.removeKid, U(2), { playerId: leoId }, "NOT_YOUR_KID");
   await db.collection("config").doc("app").set({ family: false });
   await ok("remove works with the flag off", family.removeKid, U(1), { playerId: leoId });
+  check("Leo's logs and progress gone",
+    (await db.collection("activityLogs").where("playerId", "==", leoId).get()).empty &&
+    (await db.collection("familyProgress").where("playerId", "==", leoId).get()).empty);
+  await bad("logging refused with the flag off", activity.logActivity, U(1), { ...logBase, forPlayerIds: [P(1)] }, "FAMILY_DISABLED");
+  await ok("delete still works with the flag off", activity.deleteActivity, U(1), { logId: `${P(1)}_badminton_${day(14)}` });
   check("Leo's stub and family doc gone",
     (await get(db, "players", leoId)) === undefined && (await get(db, "familyMembers", leoId)) === undefined);
   await bad("updateKid refused with the flag off", family.updateKid, U(1), { playerId: mayaId, nickname: "Maya" }, "FAMILY_DISABLED");
@@ -202,6 +343,9 @@ async function main(): Promise<void> {
   const after = (await db.collection("familyMembers").where("managedByUid", "==", U(1)).get()).size;
   check("cleanupAccount deletes every kid", summary.kidsDeleted === before && after === 0, `${summary.kidsDeleted}/${before}`);
   check("Maya's stub gone with the parent", (await get(db, "players", mayaId)) === undefined);
+  check("every log and progress doc the parent owned is gone",
+    (await db.collection("activityLogs").where("ownerUid", "==", U(1)).get()).empty &&
+    (await db.collection("familyProgress").where("ownerUid", "==", U(1)).get()).empty);
 
   console.log(`\n${passes} passed, ${failures} failed`);
   process.exit(failures ? 1 : 0);
