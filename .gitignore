@@ -8,3 +8,13 @@ firebase-debug.*.log
 ui-debug.log
 .firebase/
 firestore-debug.log
+
+# Local secrets / per-project config: never commit (see MCP_README.md)
+.env.*
+!.env.example
+*.secret.local
+service-account*.json
+*.pem
+*.key
+*.p12
+

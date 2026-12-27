@@ -2,3 +2,13 @@ lib/
 node_modules/
 .env
 .env.local
+
+# Local secrets / per-project config: never commit (see MCP_README.md)
+.env.*
+!.env.example
+*.secret.local
+service-account*.json
+*.pem
+*.key
+*.p12
+
