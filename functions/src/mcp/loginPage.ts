@@ -30,6 +30,10 @@ export interface LoginPageInput {
  */
 export function loginPage(input: LoginPageInput): { html: string; csp: string } {
   const nonce = randomBytes(16).toString("base64");
+  // Browsers apply form-action to the redirect that follows the form POST, so the
+  // client's return address must be allowed too or Allow/Deny silently do nothing.
+  let returnOrigin = "";
+  try { returnOrigin = new URL(input.params.redirect_uri ?? "").origin; } catch { returnOrigin = ""; }
   const scopeItems = input.scopes.map((s) => `<li>${esc(SCOPES[s])}</li>`).join("");
   const hidden = Object.entries(input.params)
     .map(([k, v]) => `<input type="hidden" name="${esc(k)}" value="${esc(v)}">`).join("");
@@ -66,6 +70,7 @@ export function loginPage(input: LoginPageInput): { html: string; csp: string } 
     <button type="button" id="allowBtn" class="primary">Allow</button>
     <button type="button" id="denyBtn" class="secondary">Deny</button>
   </form>
+  <p id="consentErr" class="err"></p>
 </div>
 <script nonce="${nonce}" src="${FIREBASE_SDK}/firebase-app-compat.js"></script>
 <script nonce="${nonce}" src="${FIREBASE_SDK}/firebase-auth-compat.js"></script>
@@ -84,9 +89,11 @@ export function loginPage(input: LoginPageInput): { html: string; csp: string } 
     $("consent").classList.remove("hidden");
   });
   const submit = async (d) => {
-    $("decisionField").value = d;
-    if (d === "allow") $("idToken").value = await auth.currentUser.getIdToken(true);
-    $("decision").submit();
+    try {
+      $("decisionField").value = d;
+      if (d === "allow") $("idToken").value = await auth.currentUser.getIdToken(true);
+      $("decision").submit();
+    } catch (e) { $("consentErr").textContent = (e && e.message) ? e.message : "Something went wrong. Try again."; }
   };
   $("allowBtn").onclick = () => submit("allow");
   $("denyBtn").onclick = () => submit("deny");
@@ -99,7 +106,7 @@ export function loginPage(input: LoginPageInput): { html: string; csp: string } 
     "connect-src https://identitytoolkit.googleapis.com https://securetoken.googleapis.com https://www.googleapis.com",
     `frame-src https://${input.firebase.authDomain} https://accounts.google.com`,
     "img-src 'self' data:",
-    "form-action 'self'",
+    `form-action 'self'${returnOrigin && returnOrigin !== "null" ? " " + returnOrigin : ""}`,
     "base-uri 'none'",
     "frame-ancestors 'none'",
   ].join("; ");
