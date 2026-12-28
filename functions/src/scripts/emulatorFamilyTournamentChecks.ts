@@ -31,6 +31,8 @@ const regs = require("../callables/registrations") as typeof import("../callable
 const fm = require("../services/familyMatches") as typeof import("../services/familyMatches");
 const mu = require("../services/memberUids") as typeof import("../services/memberUids");
 const mn = require("../services/matchNotifications") as typeof import("../services/matchNotifications");
+const adj = require("../triggers/autoDrawJob") as typeof import("../triggers/autoDrawJob");
+const dt = require("../services/draw/tournament") as typeof import("../services/draw/tournament");
 const psc = require("../triggers/onPlaySessionCreated") as typeof import("../triggers/onPlaySessionCreated");
 
 let failures = 0;
@@ -213,6 +215,21 @@ async function main(): Promise<void> {
   // ── match badges ──
   const avaTJ = await ok("Sam enters Ava solo in TJ", regs.register, U(2), { tournamentId: TJ, forPlayerId: ava });
   const regA = r1?.registrationId as string;
+
+  // ── draw notices reach the parent, one per kid ──
+  const tjState = await dt.loadDrawState(db, TJ);
+  await adj.notifyEntries(db, tjState?.entries ?? [], {
+    type: "draw_generated", tournamentId: TJ, title: "The draw is out", body: "Check your first match!",
+  });
+  const drawP = (await inbox(db, U(1))).filter((n) => n.type === "draw_generated");
+  const drawS = (await inbox(db, U(2))).filter((n) => n.type === "draw_generated");
+  check("draw notice: Priya gets one per kid (Maya, Leo)", drawP.length === 2 &&
+    drawP.some((n) => n.title === "Maya: The draw is out") && drawP.some((n) => n.title === "Leo: The draw is out"),
+    drawP.map((n) => n.title).join(" | "));
+  check("draw notice: Sam gets \"Ava: …\" with forPlayerId + tournamentId", drawS.length === 1 &&
+    drawS[0].title === "Ava: The draw is out" && drawS[0].forPlayerId === ava.toUpperCase() && drawS[0].tournamentId === TJ,
+    JSON.stringify(drawS));
+
   const regB = avaTJ?.registrationId as string;
   const match = {
     tournamentId: TJ, teamAId: regA, teamBId: regB, statusRaw: "finished", winnerRegistrationId: regA,
