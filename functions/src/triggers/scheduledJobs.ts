@@ -1,6 +1,7 @@
 import { onSchedule } from "firebase-functions/v2/scheduler";
 import { logger } from "firebase-functions/v2";
-import { getFirestore, Timestamp } from "firebase-admin/firestore";
+import { Firestore, getFirestore, Timestamp } from "firebase-admin/firestore";
+import { INVITES, REVOKED_CODE_TTL_MS } from "../services/privateSessions";
 import { RegistrationDoc, registrationPlayerIds } from "../types";
 import { clearStaleTokens } from "../services/tokenCleanup";
 
@@ -12,6 +13,7 @@ import { clearStaleTokens } from "../services/tokenCleanup";
  *   touched: nothing writes it yet. Dead tokens are cleared when FCM rejects
  *   them (notifications.ts).
  * - Logs tournament counts for monitoring.
+ * - Deletes private-session invite codes revoked 30+ days ago.
  */
 export const hourlyCleanup = onSchedule("every 1 hours", async () => {
   const db = getFirestore();
@@ -30,7 +32,27 @@ export const hourlyCleanup = onSchedule("every 1 hours", async () => {
     .get();
 
   logger.info(`Active upcoming tournaments: ${upcomingSnap.size}`);
+
+  // Private Open Play: invite codes reset or cancelled more than 30 days ago.
+  const removed = await deleteRevokedInvites(db, new Date());
+  if (removed > 0) logger.info(`Deleted ${removed} revoked private-session invite codes`);
 });
+
+/** Deletes `privateSessionInvites` docs revoked before `now - 30 days`. Returns how many. */
+export async function deleteRevokedInvites(db: Firestore, now: Date): Promise<number> {
+  const cutoff = Timestamp.fromMillis(now.getTime() - REVOKED_CODE_TTL_MS);
+  let total = 0;
+  for (;;) {
+    const snap = await db.collection(INVITES).where("revokedAt", "<", cutoff).limit(400).get();
+    if (snap.empty) break;
+    const batch = db.batch();
+    snap.docs.forEach((d) => batch.delete(d.ref));
+    await batch.commit();
+    total += snap.size;
+    if (snap.size < 400) break;
+  }
+  return total;
+}
 
 /**
  * Runs every 6 hours. Cleans up flagged/spam events.

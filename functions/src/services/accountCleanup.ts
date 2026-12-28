@@ -1,7 +1,7 @@
 import { Firestore, FieldValue, Timestamp, DocumentData } from "firebase-admin/firestore";
 import { logger } from "firebase-functions/v2";
 import { playerForUid } from "./identity";
-import { sessionWindow } from "./openPlay";
+import { SESSION_COLLECTIONS, sessionWindow } from "./openPlay";
 import { cancelSessionFor, leaveSessionFor } from "../callables/openPlay";
 import { deletePhotoFiles } from "./profilePhotos";
 import { PLAYER_PRIVATE } from "./playerPrivate";
@@ -69,10 +69,15 @@ export async function cleanupAccount(db: Firestore, uid: string): Promise<Cleanu
 
     // Open Play: upcoming active sessions the player is in or waiting for.
     const seen = new Set<string>();
-    const hosted = await db.collection("playSessions").where("hostId", "==", uid).get();
-    const attending = await db.collection("playSessions").where("attendeeIds", "array-contains-any", ids).get();
-    const waiting = await db.collection("playSessions").where("waitlistIds", "array-contains-any", ids).get();
-    for (const doc of [...hosted.docs, ...attending.docs, ...waiting.docs]) {
+    // Both collections: public playSessions and privateSessions.
+    const sessionDocs = [];
+    for (const collection of SESSION_COLLECTIONS) {
+      const hosted = await db.collection(collection).where("hostId", "==", uid).get();
+      const attending = await db.collection(collection).where("attendeeIds", "array-contains-any", ids).get();
+      const waiting = await db.collection(collection).where("waitlistIds", "array-contains-any", ids).get();
+      sessionDocs.push(...hosted.docs, ...attending.docs, ...waiting.docs);
+    }
+    for (const doc of sessionDocs) {
       if (seen.has(doc.id)) continue;
       seen.add(doc.id);
       const s = doc.data();

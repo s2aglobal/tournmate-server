@@ -13,6 +13,7 @@ export { onRegistrationDeleted } from "./triggers/onRegistrationDeleted";
 export { onMatchFinished } from "./triggers/onMatchFinished";
 export { onPlaySessionCreated } from "./triggers/onPlaySessionCreated";
 export { onSessionJoined } from "./triggers/onSessionJoined";
+export { onPrivateSessionUpdated } from "./triggers/onPrivateSessionUpdated";
 export { onMatchWritten } from "./triggers/onMatchWritten";
 export { onRegistrationWrittenStandings } from "./triggers/onRegistrationWrittenStandings";
 export { onRegistrationWrittenMemberUids, onMatchWrittenMemberUids } from "./triggers/memberUids";
@@ -20,6 +21,9 @@ export { onPlayerWritten } from "./triggers/onPlayerWritten";
 
 // ─── Callables (server authority) ───────────────────────
 export { createSession, updateSession, joinSession, leaveSession, cancelSession, finishSession, deleteSession } from "./callables/openPlay";
+export {
+  previewInvite, joinByInvite, resetInviteLink, listCoPlayers, invitePlayers, removeSessionPlayer,
+} from "./callables/privateSessions";
 export { setGender, setProfilePhoto, removeProfilePhoto } from "./callables/profile";
 export { deleteAccount } from "./callables/account";
 export { findPlayerByContact, updatePrivateProfile } from "./callables/playerPrivate";

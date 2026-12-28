@@ -1,7 +1,7 @@
 import { onSchedule } from "firebase-functions/v2/scheduler";
 import { logger } from "firebase-functions/v2";
 import { FieldValue, Firestore, Timestamp, getFirestore } from "firebase-admin/firestore";
-import { isActiveSession, sessionWindow } from "../services/openPlay";
+import { SESSION_COLLECTIONS, isActiveSession, sessionWindow } from "../services/openPlay";
 import { playerForUid } from "../services/identity";
 import { notifyPlayer } from "../services/notifyPlayer";
 
@@ -9,7 +9,7 @@ import { notifyPlayer } from "../services/notifyPlayer";
 const LOOKBACK_MS = 48 * 3600_000;
 
 /**
- * Every 15 minutes: Open Play sessions that are over but still active are
+ * Every 15 minutes: Open Play sessions (public and private) that are over but still active are
  * closed, so nobody has to remember to tap "Finish Session".
  * - Someone besides the host joined: `status: "completed"`. The
  *   onSessionJoined trigger then tells everyone (host included) to log
@@ -23,12 +23,16 @@ export const autoCloseSessions = onSchedule({ schedule: "every 15 minutes", regi
   });
 
 export async function runAutoCloseSessions(db: Firestore, now: Date): Promise<void> {
-  const started = await db.collection("playSessions")
-    .where("date", "<=", Timestamp.fromDate(now))
-    .where("date", ">=", Timestamp.fromMillis(now.getTime() - LOOKBACK_MS))
-    .get();
+  const docs = [];
+  for (const collection of SESSION_COLLECTIONS) {
+    const started = await db.collection(collection)
+      .where("date", "<=", Timestamp.fromDate(now))
+      .where("date", ">=", Timestamp.fromMillis(now.getTime() - LOOKBACK_MS))
+      .get();
+    docs.push(...started.docs);
+  }
 
-  for (const doc of started.docs) {
+  for (const doc of docs) {
     if (!isActiveSession(doc.data()) || sessionWindow(doc.data()).end > now) continue;
     try {
       const outcome = await db.runTransaction(async (tx) => {
@@ -41,7 +45,10 @@ export async function runAutoCloseSessions(db: Firestore, now: Date): Promise<vo
           autoClosed: played ? "ended" : "noPlayers",
           closedAt: FieldValue.serverTimestamp(),
         });
-        return { played, hostId: s.hostId as string | undefined, title: (s.title as string) || "Open Play" };
+        return {
+          played, hostId: s.hostId as string | undefined, title: (s.title as string) || "Open Play",
+          isPrivate: s.visibility === "private",
+        };
       });
       if (!outcome) continue;
       logger.info(`autoCloseSessions: ${doc.id} ${outcome.played ? "completed" : "cancelled (no players)"}`);
@@ -51,7 +58,7 @@ export async function runAutoCloseSessions(db: Firestore, now: Date): Promise<vo
           type: "session_cancelled",
           title: "Session Closed",
           body: `Nobody joined "${outcome.title}", so it was closed.`,
-          data: { sessionId: doc.id },
+          data: outcome.isPrivate ? { sessionId: doc.id, visibility: "private" } : { sessionId: doc.id },
         });
       }
     } catch (err) {

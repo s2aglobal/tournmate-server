@@ -49,43 +49,7 @@ export const onSessionJoined = onDocumentUpdated(
     const afterStatus = after.status as string | undefined;
 
     if (beforeStatus !== "completed" && afterStatus === "completed") {
-      const attendeeIds: string[] = after.attendeeIds ?? [];
-      // Closed by autoCloseSessions: the host didn't tap Finish, so remind them too.
-      const autoClosed = after.autoClosed === "ended";
-      logger.info(`Session ${sessionId} finished${autoClosed ? " (auto)" : " by host"}, notifying ${attendeeIds.length} attendees`);
-
-      for (const attendeeId of attendeeIds) {
-        const attendee = await playerById(db, attendeeId);
-        const playerData = attendee?.data;
-        if (!attendee || !playerData) continue;
-        const playerUid = playerData.firebaseUid;
-        // Don't notify the host who finished it
-        if (!autoClosed && playerUid === hostId) continue;
-
-        // Write inbox notification
-        if (playerUid) {
-          await db.collection("notifications").add({
-            recipientId: playerUid,
-            type: "session_finished",
-            title: "Session Complete! 🏁",
-            body: `"${sessionTitle}" has ended. Don't forget to log your calories!`,
-            sessionId,
-            read: false,
-            createdAt: FieldValue.serverTimestamp(),
-          });
-        }
-
-        // Send push
-        const playerToken = await deviceTokenFor(db, playerData, attendee.docId);
-        if (playerToken) {
-          await sendToPlayer(
-            playerToken,
-            "Session Complete! 🏁",
-            `"${sessionTitle}" has ended. Don't forget to log your calories!`,
-            { type: "session_finished", sessionId },
-          );
-        }
-      }
+      await notifySessionFinished(db, sessionId, after);
       return;
     }
 
@@ -417,5 +381,55 @@ async function notifyPlayer(db: Firestore, playerId: string, title: string, body
   const token = await deviceTokenFor(db, player, snap.id);
   if (token) {
     await sendToPlayer(token, title, body, { type: "session_removed", sessionId });
+  }
+}
+
+/**
+ * "Session Complete" inbox + push to every attendee. The host is skipped
+ * when they tapped Finish themselves (not when autoCloseSessions closed it).
+ * Used for public sessions (this trigger) and private ones
+ * (onPrivateSessionUpdated).
+ */
+export async function notifySessionFinished(db: Firestore, sessionId: string, after: DocumentData): Promise<void> {
+  const hostId = after.hostId as string | undefined;
+  const sessionTitle = (after.title as string) || "Open Play";
+  const extra: Record<string, string> = after.visibility === "private" ? { visibility: "private" } : {};
+  const attendeeIds: string[] = after.attendeeIds ?? [];
+  // Closed by autoCloseSessions: the host didn't tap Finish, so remind them too.
+  const autoClosed = after.autoClosed === "ended";
+  logger.info(`Session ${sessionId} finished${autoClosed ? " (auto)" : " by host"}, notifying ${attendeeIds.length} attendees`);
+
+  for (const attendeeId of attendeeIds) {
+    const attendee = await playerById(db, attendeeId);
+    const playerData = attendee?.data;
+    if (!attendee || !playerData) continue;
+    const playerUid = playerData.firebaseUid;
+    // Don't notify the host who finished it
+    if (!autoClosed && playerUid === hostId) continue;
+
+    // Write inbox notification
+    if (playerUid) {
+      await db.collection("notifications").add({
+        recipientId: playerUid,
+        type: "session_finished",
+        title: "Session Complete! 🏁",
+        body: `"${sessionTitle}" has ended. Don't forget to log your calories!`,
+        sessionId,
+        ...extra,
+        read: false,
+        createdAt: FieldValue.serverTimestamp(),
+      });
+    }
+
+    // Send push
+    const playerToken = await deviceTokenFor(db, playerData, attendee.docId);
+    if (playerToken) {
+      await sendToPlayer(
+        playerToken,
+        "Session Complete! 🏁",
+        `"${sessionTitle}" has ended. Don't forget to log your calories!`,
+        { type: "session_finished", sessionId, ...extra },
+      );
+    }
   }
 }
