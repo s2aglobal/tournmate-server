@@ -87,6 +87,10 @@ expect(set_doc(f"familyMembers/{KID}/coachNotes/N3", None, {"text": "spam"}), 40
 expect(set_doc("coachLinks/K7P2QX9MDA", "owner", {"kidId": KID, "parentUid": "parent"}), 200, "seed coach link")
 expect(get("coachLinks/K7P2QX9MDA", "parent"), 403, "parent can't read a coach link doc")
 expect(get("coachLinks/K7P2QX9MDA", None), 403, "signed out can't read a coach link doc")
+expect(set_doc("safetyReports/R1", "owner", {"reporterUid": "parent", "targetId": "S1"}), 200, "seed safety report")
+expect(get("safetyReports/R1", "parent"), 403, "reporter can't read their safety report")
+expect(get("safetyReports/R1", None), 403, "signed out can't read a safety report")
+expect(set_doc("safetyReports/R2", "parent", {"reporterUid": "parent"}), 403, "client can't write a safety report")
 expect(set_doc("coachLinks/NEWCODE000", "parent", {"kidId": KID, "parentUid": "parent"}), 403, "parent can't create a link directly")
 
 print(f"\n{'FAILURES: ' + str(failures) if failures else 'All rules checks passed'} [phase {PHASE}]")

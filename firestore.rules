@@ -599,6 +599,10 @@ service cloud.firestore {
     match /coachLinks/{code} {
       allow read, write: if false;
     }
+    // Safety reports: server only (the team reads them by email).
+    match /safetyReports/{id} {
+      allow read, write: if false;
+    }
     // "We played today": logs and derived progress for Me and my kids.
     // Read with `where ownerUid == uid`; written by the callables only.
     match /activityLogs/{logId} {

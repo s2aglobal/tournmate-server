@@ -8,6 +8,7 @@ import { PLAYER_PRIVATE } from "./playerPrivate";
 import { deleteMcpDataForUser } from "../mcp/accountData";
 import { FAMILY_MEMBERS, removeKidData } from "./family";
 import { deleteCoachDataFor } from "./coachNotes";
+import { forgetSafetyReporter } from "./safetyReports";
 import { deleteProgressFor } from "./familyProgress";
 import { syncRegistrationMemberUids } from "./memberUids";
 
@@ -41,6 +42,7 @@ export interface CleanupSummary {
   privateDeleted: number;
   mcpDeleted: number;
   kidsDeleted: number;
+  safetyReportsAnonymized: number;
   activityDeleted: number;
 }
 
@@ -103,7 +105,7 @@ export async function cleanupAccount(db: Firestore, uid: string): Promise<Cleanu
   const summary: CleanupSummary = {
     playerDeleted: false, sessionsLeft: 0, sessionsCancelled: 0,
     registrationsDeleted: 0, partnerCleared: 0, notificationsDeleted: 0, photosDeleted: 0,
-    privateDeleted: 0, mcpDeleted: 0, kidsDeleted: 0, activityDeleted: 0,
+    privateDeleted: 0, mcpDeleted: 0, kidsDeleted: 0, activityDeleted: 0, safetyReportsAnonymized: 0,
   };
   const me = await playerForUid(db, uid);
 
@@ -217,6 +219,12 @@ export async function cleanupAccount(db: Firestore, uid: string): Promise<Cleanu
     summary.mcpDeleted = await deleteMcpDataForUser(db, uid);
   } catch (err) {
     logger.error(`cleanupAccount ${uid}: mcp data`, err);
+  }
+  // Safety reports stay (safety record) without who sent them.
+  try {
+    summary.safetyReportsAnonymized = await forgetSafetyReporter(db, uid);
+  } catch (err) {
+    logger.error(`cleanupAccount ${uid}: safety reports`, err);
   }
   logger.info(`cleanupAccount ${uid}`, summary);
   return summary;

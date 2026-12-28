@@ -31,6 +31,8 @@ export { addKid, updateKid, removeKid, setPinned } from "./callables/family";
 export {
   createCoachLink, listCoachLinks, stopCoachLink, previewCoachLink, sendCoachNote, reviewCoachNote,
 } from "./callables/coachNotes";
+export { reportSafetyConcern } from "./callables/safetyReports";
+export { onSafetyReportCreated } from "./triggers/safetyReports";
 export { logActivity, editActivity, deleteActivity, setGoal } from "./callables/familyActivity";
 export { findPlayerByContact, updatePrivateProfile } from "./callables/playerPrivate";
 export { submitFeedback } from "./callables/feedback";
