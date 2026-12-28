@@ -7,6 +7,7 @@ import { deletePhotoFiles } from "./profilePhotos";
 import { PLAYER_PRIVATE } from "./playerPrivate";
 import { deleteMcpDataForUser } from "../mcp/accountData";
 import { FAMILY_MEMBERS, removeKidData } from "./family";
+import { deleteCoachDataFor } from "./coachNotes";
 import { deleteProgressFor } from "./familyProgress";
 import { syncRegistrationMemberUids } from "./memberUids";
 
@@ -167,6 +168,7 @@ export async function cleanupAccount(db: Firestore, uid: string): Promise<Cleanu
     try {
       await leaveKidSessions(db, kid.id, uid);
       await removeKidEntries(db, kid.id);
+      await deleteCoachDataFor(db, kid.id);
       await removeKidData(db, kid.id);
       summary.kidsDeleted++;
     } catch (err) {

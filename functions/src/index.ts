@@ -28,6 +28,9 @@ export {
 export { setGender, setProfilePhoto, removeProfilePhoto } from "./callables/profile";
 export { deleteAccount } from "./callables/account";
 export { addKid, updateKid, removeKid, setPinned } from "./callables/family";
+export {
+  createCoachLink, listCoachLinks, stopCoachLink, previewCoachLink, sendCoachNote, reviewCoachNote,
+} from "./callables/coachNotes";
 export { logActivity, editActivity, deleteActivity, setGoal } from "./callables/familyActivity";
 export { findPlayerByContact, updatePrivateProfile } from "./callables/playerPrivate";
 export { submitFeedback } from "./callables/feedback";

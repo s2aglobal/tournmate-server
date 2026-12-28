@@ -75,5 +75,19 @@ for coll, doc in [("activityLogs", "LOG1"), ("familyProgress", "PROG1")]:
     expect(merge(f"{coll}/{doc}", "parent", {"sessions": 99}), 403, f"owner can't write {coll} directly")
     expect(set_doc(f"{coll}/NEW", "parent", {"ownerUid": "parent"}), 403, f"owner can't create {coll}")
 
+# Coach notes (slice 4): parent read only; coach links server only
+NOTE = f"familyMembers/{KID}/coachNotes/N1"
+expect(set_doc(NOTE, "owner", {"text": "Great footwork", "coachName": "Coach Ravi", "status": "pending"}), 200, "seed coach note")
+expect(get(NOTE, None), 403, "signed out can't read a coach note")
+expect(get(NOTE, "stranger"), 403, "another user can't read a coach note")
+expect(get(NOTE, "parent"), 200, "parent reads their kid's coach note")
+expect(set_doc(f"familyMembers/{KID}/coachNotes/N2", "parent", {"text": "fake", "status": "shown"}), 403, "parent can't write a note")
+expect(merge(NOTE, "parent", {"status": "shown"}), 403, "parent can't show a note directly")
+expect(set_doc(f"familyMembers/{KID}/coachNotes/N3", None, {"text": "spam"}), 403, "signed out can't write a note")
+expect(set_doc("coachLinks/K7P2QX9MDA", "owner", {"kidId": KID, "parentUid": "parent"}), 200, "seed coach link")
+expect(get("coachLinks/K7P2QX9MDA", "parent"), 403, "parent can't read a coach link doc")
+expect(get("coachLinks/K7P2QX9MDA", None), 403, "signed out can't read a coach link doc")
+expect(set_doc("coachLinks/NEWCODE000", "parent", {"kidId": KID, "parentUid": "parent"}), 403, "parent can't create a link directly")
+
 print(f"\n{'FAILURES: ' + str(failures) if failures else 'All rules checks passed'} [phase {PHASE}]")
 raise SystemExit(1 if failures else 0)

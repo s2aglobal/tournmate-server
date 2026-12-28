@@ -6,6 +6,7 @@ import { fail } from "./errors";
 import { CALLABLE_OPTS, Data, dataOf, requirePlayer, requireString, requireUid } from "./shared";
 import { CATALOG_SPORT_IDS } from "../config/sportsCatalog";
 import { countRate } from "../services/privateSessions";
+import { deleteCoachDataFor } from "../services/coachNotes";
 import { canonicalPlayerId } from "../services/identity";
 import {
   ADD_KID_PER_DAY, CONSENT_VERSION, FAMILY_MEMBERS, JUNIOR_KIND, KID_LEVELS, KidLevel, MAX_KIDS, NICKNAME_MAX,
@@ -187,6 +188,7 @@ export const removeKid = onCall(CALLABLE_OPTS, async (req) => {
   const kid = await requireOwnKid(db, uid, requireString(d, "playerId", 64));
   await leaveKidSessions(db, kid.id, uid);
   await removeKidEntries(db, kid.id);
+  await deleteCoachDataFor(db, kid.id);
   await removeKidData(db, kid.id);
   return { removed: true };
 });

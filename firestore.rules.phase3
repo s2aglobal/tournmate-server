@@ -616,6 +616,16 @@ service cloud.firestore {
     match /familyMembers/{kidId} {
       allow read: if isAuthenticated() && resource.data.managedByUid == request.auth.uid;
       allow write: if false;
+      // Coach notes (slice 4): the parent only, pending or shown; written by the callables.
+      match /coachNotes/{noteId} {
+        allow read: if isAuthenticated()
+          && get(/databases/$(database)/documents/familyMembers/$(kidId)).data.managedByUid == request.auth.uid;
+        allow write: if false;
+      }
+    }
+    // Coach links: server only (codes are secrets).
+    match /coachLinks/{code} {
+      allow read, write: if false;
     }
     // "We played today": logs and derived progress for Me and my kids.
     // Read with `where ownerUid == uid`; written by the callables only.
