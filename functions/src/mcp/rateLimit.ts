@@ -1,7 +1,8 @@
 import { Firestore, FieldValue, Timestamp } from "firebase-admin/firestore";
 import { createHash } from "crypto";
 
-export const RATE_LIMITS = "mcpRateLimits";
+import { RATE_LIMITS } from "./collections";
+export { RATE_LIMITS };
 
 /** Per-window limits. Tune here. */
 export const LIMITS = {
@@ -11,7 +12,7 @@ export const LIMITS = {
   writesPerMinute: 10,
   /** Dynamic client registrations, per caller IP per hour. */
   registerPerIpPerHour: 20,
-  /** /token and /authorize/decision, per caller IP per minute. */
+  /** /token, /revoke and /authorize/decision, per caller IP per minute. */
   authPerIpPerMinute: 30,
 } as const;
 
@@ -34,9 +35,17 @@ export async function hit(db: Firestore, key: string, max: number, windowSec: nu
   });
 }
 
-/** Client IP from Cloud Functions / Cloud Run (first X-Forwarded-For hop), hashed before use as a key. */
-export function clientIp(headers: Record<string, unknown>, fallback?: string): string {
-  const xff = headers["x-forwarded-for"];
-  const first = typeof xff === "string" ? xff.split(",")[0].trim() : undefined;
-  return first || fallback || "unknown";
+/**
+ * Caller IP for per-IP limits. X-Forwarded-For is "<whatever the client sent>, ..., <real client IP>":
+ * Google's front end (Cloud Run / Cloud Functions v2) APPENDS the address it actually saw, so only the
+ * right-most entry can be trusted. The left-most is client-controlled and must never be used.
+ * `trustedProxyHops`: extra proxies of ours in front of Cloud Run that also append (e.g. 1 for an
+ * external HTTPS load balancer on a custom domain); 0 for the default run.app / cloudfunctions.net URL.
+ */
+export function clientIp(headers: Record<string, unknown>, fallback?: string, trustedProxyHops = 0): string {
+  const raw = headers["x-forwarded-for"];
+  const xff = Array.isArray(raw) ? raw.join(",") : raw;
+  const hops = typeof xff === "string" ? xff.split(",").map((s) => s.trim()).filter(Boolean) : [];
+  const pick = hops[hops.length - 1 - trustedProxyHops];
+  return pick || fallback || "unknown";
 }

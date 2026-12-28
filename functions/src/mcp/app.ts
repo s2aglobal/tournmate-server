@@ -8,7 +8,7 @@ import {
   protectedResourceMetadata,
 } from "./oauth";
 import { verifyAccessToken } from "./tokens";
-import { GRANTS } from "./store";
+import { GRANTS, GrantDoc, grantMatchesToken } from "./store";
 import { buildMcpServer } from "./mcpServer";
 import { clientIp, hit, LIMITS } from "./rateLimit";
 
@@ -103,7 +103,13 @@ export function createMcpApp(deps: AppDeps) {
         }
         return await handleToken(oauth, req, res);
       }
-      if (path === "/revoke" && req.method === "POST") return await handleRevoke(oauth, req, res);
+      if (path === "/revoke" && req.method === "POST") {
+        if (!(await hit(deps.db, `rev:${ip}`, LIMITS.authPerIpPerMinute, 60))) {
+          res.status(429).json({ error: "rate_limited", error_description: "Too many requests." });
+          return;
+        }
+        return await handleRevoke(oauth, req, res);
+      }
 
       if (path === "/mcp") {
         if (req.method !== "POST") {
@@ -119,9 +125,10 @@ export function createMcpApp(deps: AppDeps) {
         } catch {
           return unauthorized(res, cfg, "invalid_token", "The access token is invalid or expired.");
         }
-        // Revocation takes effect immediately, not only at token expiry.
+        // Revocation takes effect immediately, not only at token expiry. The grant must also
+        // belong to the same user and the same client the token was issued to.
         const grant = await deps.db.collection(GRANTS).doc(claims.grantId).get();
-        if (!grant.exists || grant.get("revoked") === true || grant.get("uid") !== claims.uid) {
+        if (!grant.exists || !grantMatchesToken(grant.data() as Partial<GrantDoc>, claims)) {
           return unauthorized(res, cfg, "invalid_token", "This connection was revoked. Connect TournMate again.");
         }
         if (!(await hit(deps.db, `u:${claims.uid}`, LIMITS.userPerMinute, 60))) {

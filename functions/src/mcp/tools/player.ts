@@ -1,11 +1,11 @@
 import { DocumentData, Timestamp } from "firebase-admin/firestore";
-import { submitFeedback, FEEDBACK_TAGS } from "../../callables/feedback";
-import { ratePlayer } from "../../callables/ratings";
+import { FEEDBACK_TAGS } from "../../callables/feedback";
 import { playerById, playerForUid, sameId } from "../../services/identity";
 import { resolveEloRatings, DEFAULT_ELO } from "../../services/elo";
 import { reviewerDisplayName } from "../../services/ratings";
 import { parseSportType, SportType } from "../../types";
-import { DRAFTS } from "../store";
+import { DRAFTS } from "../collections";
+import { PRIVATE_SESSIONS } from "../../services/openPlay";
 import { sessionSummary } from "./openPlay";
 import { liveSports, tournamentSummary } from "./tournaments";
 import {
@@ -48,15 +48,31 @@ export async function getMyStatus(ctx: ToolContext) {
       ctx.db.collection("playSessions").where("waitlistIds", "array-contains", p.id).limit(30).get(),
     ]);
     const active = (d: DocumentData) => (d.status ?? "active") === "active";
+    const upcoming = (d: DocumentData) => (toDate(d.date)?.getTime() ?? 0) >= Date.now();
+    // Private sessions the user belongs to (host, attendee or waitlist). memberUids covers all three,
+    // so one single-field query is enough; split in memory. Never includes sessions they're not in.
+    const priv = await ctx.db.collection(PRIVATE_SESSIONS).where("memberUids", "array-contains", ctx.uid).limit(50).get();
+    const privDocs = priv.docs.filter((d) => active(d.data()) && upcoming(d.data()));
+    const byStart = (a: { start: { utc: string | null } }, b: { start: { utc: string | null } }) =>
+      String(a.start.utc).localeCompare(String(b.start.utc));
+    const waitRow = (d: FirebaseFirestore.QueryDocumentSnapshot) => ({
+      ...sessionSummary(ctx, d.id, d.data()),
+      waitlistPosition: idsOf(d.get("waitlistIds")).findIndex((x) => sameId(x, p.id)) + 1,
+    });
     out.openPlay = {
-      joined: joined.docs.filter((d) => active(d.data())).map((d) => sessionSummary(ctx, d.id, d.data())),
-      hosting: hosted.docs.filter((d) => active(d.data())).map((d) => sessionSummary(ctx, d.id, d.data())),
-      waitlisted: waitlisted.docs
-        .filter((d) => active(d.data()) && (toDate(d.get("date"))?.getTime() ?? 0) >= Date.now())
-        .map((d) => ({
-          ...sessionSummary(ctx, d.id, d.data()),
-          waitlistPosition: idsOf(d.get("waitlistIds")).findIndex((x) => sameId(x, p.id)) + 1,
-        })),
+      joined: [
+        ...joined.docs.filter((d) => active(d.data())).map((d) => sessionSummary(ctx, d.id, d.data())),
+        ...privDocs.filter((d) => d.get("hostId") !== ctx.uid && idsOf(d.get("attendeeIds")).some((x) => sameId(x, p.id)))
+          .map((d) => sessionSummary(ctx, d.id, d.data())),
+      ].sort(byStart),
+      hosting: [
+        ...hosted.docs.filter((d) => active(d.data())).map((d) => sessionSummary(ctx, d.id, d.data())),
+        ...privDocs.filter((d) => d.get("hostId") === ctx.uid).map((d) => sessionSummary(ctx, d.id, d.data())),
+      ].sort(byStart),
+      waitlisted: [
+        ...waitlisted.docs.filter((d) => active(d.data()) && upcoming(d.data())).map(waitRow),
+        ...privDocs.filter((d) => idsOf(d.get("waitlistIds")).some((x) => sameId(x, p.id))).map(waitRow),
+      ].sort(byStart),
     };
   }
 
@@ -270,7 +286,7 @@ export async function submitAppFeedback(ctx: ToolContext, a: { sport: string; mo
   return withIdempotency(ctx, "submit_app_feedback", a.idempotency_key, async () => {
     // Same callable (validation, 5/day limit, team email trigger) the apps use.
     // appPlatform is null for MCP; TODO(tournmate): add an "mcp" platform value if you want to tell them apart.
-    await runCallable(submitFeedback, ctx.uid, { sport: a.sport, mood: a.mood, tags: a.tags ?? [], text: a.text ?? "" });
+    await runCallable("submitFeedback", ctx.uid, { sport: a.sport, mood: a.mood, tags: a.tags ?? [], text: a.text ?? "" });
     return { status: "sent" };
   });
 }
@@ -336,7 +352,7 @@ export async function givePlayerFeedback(ctx: ToolContext, a: {
       throw new ToolError("NOT_PLAYED_TOGETHER", `You can only rate players you've played with in the last ${PLAYED_WITH_DAYS} days.`);
     }
     // Same callable as the apps: 1-5 stars, comment moderation, one review per rater per player, daily limit.
-    const r = await runCallable<{ status: "created" | "updated"; ratingId: string }>(ratePlayer, ctx.uid, {
+    const r = await runCallable<{ status: "created" | "updated"; ratingId: string }>("ratePlayer", ctx.uid, {
       playerId: target.id, stars: a.stars, comment: a.comment, anonymous: a.anonymous ?? false, tournamentId: a.tournament_id,
     });
     return { status: r.status, ratingId: r.ratingId, player: publicPlayer(target.id, target.data) };

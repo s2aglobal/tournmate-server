@@ -210,9 +210,33 @@ Same as dev: read the prod `run.app` URL (or map the final domain, e.g. `mcp.tou
 
 Use a different secret for each project. Rotating it later invalidates current access tokens only; clients get new ones with their refresh token, so users don't have to reconnect.
 
-Optional: add Firestore TTL policies (Cloud console → Firestore → TTL) on `expiresAt` for `mcpAuthCodes`, `mcpRateLimits` and `mcpDrafts` so expired rows are deleted automatically.
+### Retention / TTL (required before production)
+
+Every MCP collection carries an `expiresAt` field. Turn on a Firestore TTL policy for each one, once per project (dev and prod), or these collections grow forever:
+
+```bash
+for c in mcpClients mcpAuthCodes mcpGrants mcpAuditLog mcpIdempotency mcpDrafts mcpRateLimits; do
+  gcloud firestore fields ttls update expiresAt --collection-group=$c --enable-ttl --project=tournmate-dev --async
+done
+```
+
+Retention: audit log 90 days, idempotency results 30 days, drafts 7 days, auth codes 2 minutes, rate-limit counters minutes, grants 30 days after the user connected (they reconnect after that), clients 30 days after registration if never used (each use extends it). TTL deletion can lag up to a day; the server also checks `expiresAt` itself. Rows written before this change have no `expiresAt` and are never TTL-deleted.
+
+### Security notes
+
+- **Consent page:** client names are self-chosen, so the page always shows the host access is sent to, in bold. Only hosts in `src/mcp/clientTrust.ts` (`VERIFIED_CLIENT_HOSTS`) get a "Verified app" badge; everything else gets a warning. Names containing "TournMate"/"official", or a known assistant's name without its verified host, are replaced with "MCP client" at registration.
+- **Per-IP limits** use the right-most `X-Forwarded-For` hop (the one Google's front end appends). If you put an external HTTPS load balancer in front for a custom domain, pass `trustedProxyHops = 1` to `clientIp`.
+- **Callables:** MCP runs only the callables listed in `src/mcp/callables.ts`, without the onCall wrapper (no App Check, no email/email_verified on the token). Read the warning there before adding one.
+- **Account deletion:** `cleanupAccount` calls `deleteMcpDataForUser`, which deletes the user's grants, codes, audit rows, idempotency results and drafts.
 
 ---
+
+### Private sessions
+
+- `host_open_play` takes `visibility: "private"` (needs `config/app.privateSessions = true`, like the apps). The draft preview says public/private; publishing returns the invite code and link for the host to share.
+- `search_open_play` lists public sessions only; private sessions never appear.
+- `join_open_play` joins a private session only if the host invited the player in the app (`joinSession` returns NOT_INVITED otherwise). Joining by invite code is not offered over MCP in v1.
+- `get_my_status` includes private sessions the user hosts, joined or is waitlisted for (`memberUids`).
 
 ## Open questions / assumptions
 

@@ -18,6 +18,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { createMcpApp } from "../app";
 import { setConfigForTests, getConfig } from "../config";
+import { deleteMcpDataForUser } from "../accountData";
 
 if (!process.env.FIRESTORE_EMULATOR_HOST) {
   throw new Error("Run under the Firestore emulator: npm run test:mcp:emulator");
@@ -327,4 +328,60 @@ test("refresh rotation, reuse detection, revocation", async () => {
   assert.equal(rv.status, 200);
   const r3 = await form("/token", { grant_type: "refresh_token", client_id: clientId, refresh_token: t3.refresh_token });
   assert.equal(r3.status, 400);
+});
+
+test("private hosting, parallel idempotent retries, account deletion", async () => {
+  await db.collection("config").doc("app").set({ privateSessions: true }, { merge: true });
+  // Earlier tests used up this minute's write budget; the production limit is unchanged.
+  const rl = await db.collection("mcpRateLimits").get();
+  await Promise.all(rl.docs.map((d) => d.ref.delete()));
+  const t = await connect("profile:read openplay:read openplay:write");
+  const c = await mcp(t.access_token);
+
+  // Private open play: draft says private, publish returns an invite, never searchable.
+  const start = new Date(Date.now() + 6 * 24 * H).toISOString();
+  const d = data(await c.callTool({ name: "host_open_play", arguments: {
+    venue: "Cedar Park Courts", venue_latitude: 30.5, venue_longitude: -97.82, start, sport: "tennis", visibility: "private",
+  } }));
+  assert.equal(d.preview.visibility, "private");
+  const p = data(await c.callTool({ name: "host_open_play", arguments: { draft_id: d.draftId, publish: true } }));
+  assert.equal(p.session.visibility, "private", JSON.stringify(p));
+  assert.match(p.invite?.code ?? "", /^[0-9A-Z]{5}-[0-9A-Z]{5}$/);
+  assert.match(p.invite.link, /\/invite\/[0-9A-Z]{10}$/);
+  assert.ok((await db.collection("privateSessions").doc(p.session.id).get()).exists);
+  assert.ok(!(await db.collection("playSessions").doc(p.session.id).get()).exists);
+  const again = data(await c.callTool({ name: "host_open_play", arguments: { draft_id: d.draftId, publish: true } }));
+  assert.equal(again.session.id, p.session.id, "private publish is idempotent");
+  const found = data(await c.callTool({ name: "search_open_play", arguments: { latitude: 30.5, longitude: -97.82, radius_km: 5 } }));
+  assert.ok(!found.sessions.some((x: { id: string }) => x.id === p.session.id), "private sessions never in search");
+  const st = data(await c.callTool({ name: "get_my_status", arguments: {} }));
+  assert.ok(st.openPlay.hosting.some((x: { id: string }) => x.id === p.session.id), "host sees own private session");
+
+  // Two parallel retries with the same key: only one join happens.
+  const sid = "5E550000-0000-4000-8000-000000000001";
+  const both = await Promise.all([1, 2].map(() =>
+    c.callTool({ name: "join_open_play", arguments: { session_id: sid, idempotency_key: "par-join-0001" } })));
+  const okCount = both.filter((r) => !r.isError).length;
+  assert.ok(okCount >= 1, JSON.stringify(both));
+  for (const r of both.filter((x) => x.isError)) assert.match(JSON.stringify(r), /IN_PROGRESS/);
+  const attendees = ((await db.collection("playSessions").doc(sid).get()).get("attendeeIds") as string[]).filter((x) => x === ALICE);
+  assert.equal(attendees.length, 1);
+  await c.callTool({ name: "leave_open_play", arguments: { session_id: sid } });
+  await c.close();
+
+  // Account deletion removes every MCP row for the uid and ends the connection at once.
+  const removed = await deleteMcpDataForUser(db, UID);
+  assert.ok(removed > 0);
+  for (const col of ["mcpGrants", "mcpAuthCodes", "mcpAuditLog", "mcpIdempotency", "mcpDrafts"]) {
+    assert.equal((await db.collection(col).where("uid", "==", UID).get()).size, 0, `${col} cleared`);
+  }
+  const after = await fetch(`${base}/mcp`, {
+    method: "POST",
+    headers: { authorization: `Bearer ${t.access_token}`, "content-type": "application/json", accept: "application/json, text/event-stream" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+  });
+  assert.equal(after.status, 401, "deleted account's token stops working");
+  const r = await form("/token", { grant_type: "refresh_token", client_id: clientId, refresh_token: t.refresh_token });
+  assert.equal(r.status, 400, "and its refresh token too");
+  assert.equal(await deleteMcpDataForUser(db, UID), 0, "second run deletes nothing");
 });

@@ -9,7 +9,10 @@ import { createHash, randomBytes } from "crypto";
 import { parseScopes, setConfigForTests, getConfig, ALL_SCOPES, DEFAULT_SCOPES, SCOPES } from "../config";
 import { ratingsToPin } from "../tools/player";
 import { pkceMatches, signAccessToken, verifyAccessToken, sha256 } from "../tokens";
-import { validRedirectUri } from "../store";
+import { grantMatchesToken, validRedirectUri } from "../store";
+import { identifyClient, safeClientName } from "../clientTrust";
+import { clientIp } from "../rateLimit";
+import { MCP_CALLABLES } from "../callables";
 import { authorizationServerMetadata, protectedResourceMetadata } from "../oauth";
 import { ugc, decodeCursor, encodeCursor, distanceKm, when } from "../tools/common";
 import { loginPage, esc } from "../loginPage";
@@ -114,7 +117,7 @@ test("cursor, distance and time helpers", () => {
 
 test("login page escapes the client name and sets a nonce CSP", () => {
   const { html, csp } = loginPage({
-    clientName: "<script>alert(1)</script>",
+    client: identifyClient("<script>alert(1)</script>", "https://evil.example/cb"),
     scopes: ["profile:read"],
     params: { state: "\"><img src=x>" },
     firebase: { apiKey: "placeholder", authDomain: "example.invalid", projectId: "demo" },
@@ -208,4 +211,60 @@ test("changing preferred sport never moves a rating", () => {
   // Reverse: badminton preferred, tennis happens to equal elo, stale eloRatings.badminton.
   const pin2 = ratingsToPin(1300, { badminton: 1250, tennis: 1300 }, "badminton", "tennis");
   assert.deepEqual(pin2, { eloRatings: { badminton: 1300, tennis: 1300 }, elo: 1300 });
+});
+
+test("consent page: unknown clients get a warning and the redirect host in bold; verified hosts get a badge", () => {
+  const fake = loginPage({
+    client: identifyClient("ChatGPT", "https://evil.example/oauth/cb"),
+    scopes: ["profile:read"],
+    params: { redirect_uri: "https://evil.example/oauth/cb" },
+    firebase: { apiKey: "placeholder", authDomain: "example.invalid", projectId: "demo" },
+  }).html;
+  assert.match(fake, /hasn't verified this app/);
+  assert.match(fake, /<strong>evil\.example<\/strong>/);
+  assert.ok(!/Verified app/.test(fake));
+  const muse = loginPage({
+    client: identifyClient("Muse", "https://agent.meta.ai/api/hatch/oauth/callback"),
+    scopes: ["profile:read"],
+    params: { redirect_uri: "https://agent.meta.ai/api/hatch/oauth/callback" },
+    firebase: { apiKey: "placeholder", authDomain: "example.invalid", projectId: "demo" },
+  }).html;
+  assert.match(muse, /Verified app/);
+  assert.match(muse, /<strong>agent\.meta\.ai<\/strong>/);
+  assert.equal(identifyClient("x", "http://localhost:6274/cb").local, true);
+  assert.equal(identifyClient("x", "http://localhost:6274/cb").verified, false);
+});
+
+test("client names can't impersonate TournMate or a known assistant", () => {
+  assert.equal(safeClientName("TournMate Official", ["https://evil.example/cb"]), "MCP client");
+  assert.equal(safeClientName("Tourn Mate", ["https://evil.example/cb"]), "MCP client");
+  assert.equal(safeClientName("ChatGPT", ["https://evil.example/cb"]), "MCP client");
+  assert.equal(safeClientName("Muse", ["https://agent.meta.ai/api/hatch/oauth/callback"]), "Muse");
+  assert.equal(safeClientName("My Club Bot", ["https://club.example/cb"]), "My Club Bot");
+  assert.equal(safeClientName(undefined, ["https://club.example/cb"]), "MCP client");
+});
+
+test("rate-limit IP is the right-most X-Forwarded-For hop (left side is client-controlled)", () => {
+  assert.equal(clientIp({ "x-forwarded-for": "1.2.3.4, 9.9.9.9" }), "9.9.9.9");
+  assert.equal(clientIp({ "x-forwarded-for": "6.6.6.6,7.7.7.7, 9.9.9.9" }), "9.9.9.9");
+  assert.equal(clientIp({ "x-forwarded-for": "9.9.9.9" }), "9.9.9.9");
+  assert.equal(clientIp({ "x-forwarded-for": "1.1.1.1, 9.9.9.9, 10.0.0.1" }, undefined, 1), "9.9.9.9");
+  assert.equal(clientIp({}, "8.8.8.8"), "8.8.8.8");
+});
+
+test("access token must match its grant's user, client and scopes", () => {
+  const future = { toMillis: () => Date.now() + 60_000 } as never;
+  const grant = { uid: "u1", clientId: "mcp_A", scopes: ["profile:read", "openplay:read"], revoked: false, expiresAt: future } as never;
+  const claims = { uid: "u1", clientId: "mcp_A", scopes: ["profile:read"] as never };
+  assert.equal(grantMatchesToken(grant, claims), true);
+  assert.equal(grantMatchesToken(grant, { ...claims, clientId: "mcp_B" }), false);
+  assert.equal(grantMatchesToken(grant, { ...claims, uid: "u2" }), false);
+  assert.equal(grantMatchesToken(grant, { ...claims, scopes: ["openplay:write"] as never }), false);
+  assert.equal(grantMatchesToken({ ...(grant as object), revoked: true } as never, claims), false);
+  assert.equal(grantMatchesToken(undefined, claims), false);
+});
+
+test("MCP may only run the allowlisted callables", () => {
+  assert.deepEqual(Object.keys(MCP_CALLABLES).sort(),
+    ["createSession", "joinSession", "leaveSession", "ratePlayer", "register", "submitFeedback"]);
 });

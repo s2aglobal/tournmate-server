@@ -1,10 +1,10 @@
 import { DocumentData, Timestamp } from "firebase-admin/firestore";
 import { randomUUID, createHash } from "crypto";
-import { createSession, joinSession, leaveSession } from "../../callables/openPlay";
-import { capacityFor, sessionCapacity, sessionWindow } from "../../services/openPlay";
+import { PUBLIC_SESSIONS, capacityFor, locateSession, sessionCapacity, sessionWindow } from "../../services/openPlay";
+import { displayInviteCode } from "../../services/privateSessions";
 import { playerForUid, sameId } from "../../services/identity";
 import { parseSportType } from "../../types";
-import { DRAFTS } from "../store";
+import { DRAFTS } from "../collections";
 import {
   ToolContext, ToolError, appLink, decodeCursor, distanceKm, encodeCursor, idsOf, num, requireScope, runCallable, toDate, ugc, when,
   withIdempotency,
@@ -35,6 +35,7 @@ export function sessionSummary(ctx: ToolContext, id: string, s: DocumentData, or
     costPerPerson: num(s.costPerPerson),
     currency: s.currency ?? "USD",
     status: s.status ?? "active",
+    visibility: s.visibility === "private" ? "private" : "public",
     distanceKm: origin && lat !== null && lng !== null ? Math.round(distanceKm(origin.lat, origin.lng, lat, lng) * 10) / 10 : null,
     youAreHost: s.hostId === ctx.uid,
     youJoined: idsOf(s.attendeeUids).includes(ctx.uid),
@@ -75,7 +76,8 @@ export async function searchOpenPlay(ctx: ToolContext, a: SearchOpenPlayInput) {
   let exhausted = false;
 
   while (out.length < limit && scanned < SCAN_MAX) {
-    let q = ctx.db.collection("playSessions").where("date", ">=", Timestamp.fromMillis(from)).orderBy("date").orderBy("__name__").limit(SCAN_BATCH);
+    // Public sessions only. Private sessions live in `privateSessions` and are never searchable.
+    let q = ctx.db.collection(PUBLIC_SESSIONS).where("date", ">=", Timestamp.fromMillis(from)).orderBy("date").orderBy("__name__").limit(SCAN_BATCH);
     if (cursor) q = q.startAfter(Timestamp.fromMillis(cursor.ms), cursor.id);
     const snap = await q.get();
     if (snap.empty) {
@@ -137,6 +139,23 @@ export interface HostOpenPlayInput {
   notes?: string;
   cost_per_person?: number;
   currency?: string;
+  /** "private": invite-only, never in search; the host gets an invite code/link to share. */
+  visibility?: "public" | "private";
+}
+
+/**
+ * Link format the backend's invite parser accepts (services/privateSessions.ts
+ * normalizeInviteCode). The code alone also works in the app's "Join with code".
+ */
+const INVITE_LINK_BASE = "https://www.tournmate.com/invite/";
+
+function inviteFor(code: unknown) {
+  if (typeof code !== "string" || !code) return null;
+  return {
+    code: displayInviteCode(code),
+    link: `${INVITE_LINK_BASE}${code}`,
+    howToShare: "Only people with this code or link (or players the host invites in the app) can see and join. Share it with your group.",
+  };
 }
 
 const DRAFT_TTL_MS = 7 * 86_400_000;
@@ -163,20 +182,25 @@ export async function hostOpenPlay(ctx: ToolContext, a: HostOpenPlayInput) {
     if (a.publish) {
       if (!a.draft_id) throw new ToolError("INVALID_ARGUMENT", "Pass the draft_id returned when the draft was created.");
       const { ref, d } = await loadDraft(ctx, a.draft_id, "open_play");
-      if (d.publishedId) {
-        return { status: "published", sessionId: d.publishedId, link: appLink(ctx.cfg, `open-play/${d.publishedId}`) };
+      const sessionId = (d.publishedId as string | undefined) ?? uuidFromDraft(a.draft_id);
+      if (!d.publishedId) {
+        try {
+          await runCallable<{ sessionId: string; inviteCode?: string }>("createSession", ctx.uid, { ...d.payload, sessionId });
+        } catch (e) {
+          // A retry after a successful create: the session already exists (public or private).
+          const existing = await locateSession(ctx.db, sessionId);
+          if (!(await existing.ref.get()).exists) throw e;
+        }
+        await ref.update({ publishedId: sessionId, publishedAt: Timestamp.now() });
       }
-      const sessionId = uuidFromDraft(a.draft_id);
-      try {
-        await runCallable(createSession, ctx.uid, { ...d.payload, sessionId });
-      } catch (e) {
-        // A retry after a successful create: the session already exists.
-        const exists = (await ctx.db.collection("playSessions").doc(sessionId).get()).exists;
-        if (!exists) throw e;
-      }
-      await ref.update({ publishedId: sessionId, publishedAt: Timestamp.now() });
-      const snap = await ctx.db.collection("playSessions").doc(sessionId).get();
-      return { status: "published", session: sessionSummary(ctx, sessionId, snap.data() ?? {}) };
+      const loc = await locateSession(ctx.db, sessionId);
+      const s = (await loc.ref.get()).data() ?? {};
+      return {
+        status: "published",
+        session: sessionSummary(ctx, loc.id, s),
+        // Host only: the invite code is read from the host's own private session.
+        invite: loc.isPrivate && s.hostId === ctx.uid ? inviteFor(s.inviteCode) : null,
+      };
     }
 
     if (!a.venue || !a.start) throw new ToolError("INVALID_ARGUMENT", "A venue and a start time are needed.");
@@ -192,6 +216,8 @@ export async function hostOpenPlay(ctx: ToolContext, a: HostOpenPlayInput) {
       durationMinutes: a.duration_minutes ?? 90,
       courts: a.courts ?? 1,
     };
+    // Old apps never send visibility; createSession defaults to public. Private needs config/app.privateSessions.
+    if (a.visibility === "private") payload.visibility = "private";
     const optional: Array<[string, unknown]> = [
       ["venueAddress", a.venue_address], ["venueLatitude", a.venue_latitude], ["venueLongitude", a.venue_longitude],
       ["postalCode", a.postal_code], ["countryCode", a.country_code], ["timeZone", a.time_zone],
@@ -210,8 +236,12 @@ export async function hostOpenPlay(ctx: ToolContext, a: HostOpenPlayInput) {
         start: when(start, payload.timeZone), durationMinutes: payload.durationMinutes, gameType: payload.gameType,
         courts: payload.courts, capacity: capacityFor(payload.gameType, payload.courts as number),
         skillLevel: payload.skillLevel ?? "allLevels", costPerPerson: payload.costPerPerson ?? null,
+        visibility: payload.visibility === "private" ? "private" : "public",
+        visibilityNote: payload.visibility === "private"
+          ? "Private: invite-only. It won't appear in search or be announced; after publishing you get an invite code and link to share."
+          : "Public: anyone nearby can find and join it.",
       },
-      nextStep: "Show this to the user. Only after they confirm, call host_open_play with { draft_id, publish: true }.",
+      nextStep: "Show this to the user, including whether it is public or private. Only after they confirm, call host_open_play with { draft_id, publish: true }.",
     };
   });
 }
@@ -221,9 +251,10 @@ export async function hostOpenPlay(ctx: ToolContext, a: HostOpenPlayInput) {
 export async function joinOpenPlay(ctx: ToolContext, a: { session_id: string; idempotency_key?: string }) {
   requireScope(ctx, "openplay:write");
   return withIdempotency(ctx, "join_open_play", a.idempotency_key, async () => {
-    const r = await runCallable<{ status: "joined" | "waitlisted" }>(joinSession, ctx.uid, { sessionId: a.session_id });
-    const snap = await ctx.db.collection("playSessions").doc(a.session_id.toUpperCase()).get()
-      .then((s) => (s.exists ? s : ctx.db.collection("playSessions").doc(a.session_id).get()));
+    // Works for public sessions, and for private ones only if the host invited this player in the app
+    // (joinSession enforces that; otherwise NOT_INVITED). Joining by invite code is not offered here.
+    const r = await runCallable<{ status: "joined" | "waitlisted" }>("joinSession", ctx.uid, { sessionId: a.session_id });
+    const snap = await (await locateSession(ctx.db, a.session_id)).ref.get();
     let position: number | null = null;
     if (r.status === "waitlisted" && snap.exists) {
       const me = await playerForUid(ctx.db, ctx.uid);
@@ -241,7 +272,7 @@ export async function joinOpenPlay(ctx: ToolContext, a: { session_id: string; id
 export async function leaveOpenPlay(ctx: ToolContext, a: { session_id: string; idempotency_key?: string }) {
   requireScope(ctx, "openplay:write");
   return withIdempotency(ctx, "leave_open_play", a.idempotency_key, async () => {
-    const r = await runCallable<{ status: "left" }>(leaveSession, ctx.uid, { sessionId: a.session_id });
+    const r = await runCallable<{ status: "left" }>("leaveSession", ctx.uid, { sessionId: a.session_id });
     return { status: r.status, sessionId: a.session_id };
   });
 }

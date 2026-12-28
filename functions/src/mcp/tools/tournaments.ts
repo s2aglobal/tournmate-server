@@ -1,10 +1,9 @@
 import { DocumentData, Firestore, Timestamp } from "firebase-admin/firestore";
 import { createHash, randomUUID } from "crypto";
-import { register } from "../../callables/registrations";
 import { validateCreateTournament, ValidationError } from "../../validators";
 import { CreateTournamentBody, MatchFormat, TournamentFormat, isSinglesFormat, parseSportType } from "../../types";
 import { DEFAULT_SPORTS_CONFIG, SPORTS_CONFIG_COLLECTION, SPORTS_CONFIG_DOC_ID } from "../../config/sportsCatalog";
-import { DRAFTS } from "../store";
+import { DRAFTS } from "../collections";
 import {
   ToolContext, ToolError, appLink, decodeCursor, distanceKm, encodeCursor, num, requireScope, runCallable, toDate, ugc, when,
   withIdempotency, dropUndefined,
@@ -328,7 +327,7 @@ export async function joinTournament(ctx: ToolContext, a: { tournament_id: strin
     }
     const data: Record<string, unknown> = { tournamentId: t.id };
     if (a.partner_player_id) data.partnerId = a.partner_player_id;
-    const r = await runCallable<{ registrationId: string }>(register, ctx.uid, data);
+    const r = await runCallable<{ registrationId: string }>("register", ctx.uid, data);
     return { status: "registered", registrationId: r.registrationId, tournament: tournamentSummary(ctx, t.id, t.data()!) };
   });
 }

@@ -1,32 +1,23 @@
 import { Firestore, Timestamp, FieldValue } from "firebase-admin/firestore";
 import { AUTH_CODE_TTL_SECONDS, REFRESH_TOKEN_TTL_DAYS, Scope } from "./config";
 import { randomToken, sha256 } from "./tokens";
+import { AUDIT, CLIENTS, CLIENT_UNUSED_TTL_DAYS, CODES, DAY_MS, DRAFTS, GRANTS, IDEMPOTENCY } from "./collections";
 
 /*
- * Server-only collections (firestore.rules' final deny-all already blocks
- * clients; the Admin SDK bypasses rules):
- *   mcpClients/{clientId}      registered OAuth clients (public, PKCE)
- *   mcpAuthCodes/{sha256(code)} one-time authorization codes (2 min)
- *   mcpGrants/{grantId}        one per connection: uid, client, scopes,
- *                              refresh-token hash (+ previous hashes for reuse detection)
- *   mcpAuditLog/{autoId}       every tool call (uid, tool, result, idempotency key)
- *   mcpIdempotency/{hash}      stored results of write tools
- *   mcpDrafts/{draftId}        host_open_play / host_tournament drafts
+ * Server-only collections; see collections.ts for the list and retention.
  * Nothing here stores a raw code or refresh token.
  */
 
-export const CLIENTS = "mcpClients";
-export const CODES = "mcpAuthCodes";
-export const GRANTS = "mcpGrants";
-export const AUDIT = "mcpAuditLog";
-export const IDEMPOTENCY = "mcpIdempotency";
-export const DRAFTS = "mcpDrafts";
+export { CLIENTS, CODES, GRANTS, AUDIT, IDEMPOTENCY, DRAFTS };
 
 export interface ClientDoc {
   clientName: string;
   redirectUris: string[];
   clientUri?: string | null;
   createdAt: Timestamp;
+  /** TTL field. Unused clients go after CLIENT_UNUSED_TTL_DAYS; use pushes it out. Absent on clients registered before 2026-12-28. */
+  expiresAt?: Timestamp;
+  lastUsedAt?: Timestamp;
 }
 
 export interface CodeDoc {
@@ -69,15 +60,34 @@ export function validRedirectUri(u: unknown): u is string {
 
 export async function registerClient(db: Firestore, name: string, redirectUris: string[], clientUri: string | null) {
   const clientId = `mcp_${randomToken(18)}`;
-  const doc: ClientDoc = { clientName: name, redirectUris, clientUri, createdAt: Timestamp.now() };
+  const doc: ClientDoc = {
+    clientName: name, redirectUris, clientUri, createdAt: Timestamp.now(),
+    expiresAt: Timestamp.fromMillis(Date.now() + CLIENT_UNUSED_TTL_DAYS * DAY_MS),
+  };
   await db.collection(CLIENTS).doc(clientId).set(doc);
   return { clientId, doc };
 }
 
+/** Null when unknown or past expiresAt (TTL deletion can lag by up to a day). */
 export async function getClient(db: Firestore, clientId: unknown): Promise<ClientDoc | null> {
   if (typeof clientId !== "string" || !/^mcp_[A-Za-z0-9_-]{10,64}$/.test(clientId)) return null;
   const snap = await db.collection(CLIENTS).doc(clientId).get();
-  return snap.exists ? (snap.data() as ClientDoc) : null;
+  if (!snap.exists) return null;
+  const c = snap.data() as ClientDoc;
+  if (c.expiresAt && c.expiresAt.toMillis() < Date.now()) return null;
+  return c;
+}
+
+/**
+ * A client in use must outlive its grants: after a token exchange or refresh,
+ * push expiresAt to (refresh-token lifetime + CLIENT_UNUSED_TTL_DAYS). Writes
+ * at most about once a day per client, not on every refresh.
+ */
+export async function touchClient(db: Firestore, clientId: string, c: ClientDoc): Promise<void> {
+  if (!c.expiresAt) return; // registered before expiry existed: never TTL-deleted
+  const target = Date.now() + (REFRESH_TOKEN_TTL_DAYS + CLIENT_UNUSED_TTL_DAYS) * DAY_MS;
+  if (c.expiresAt.toMillis() > target - DAY_MS) return;
+  await db.collection(CLIENTS).doc(clientId).update({ expiresAt: Timestamp.fromMillis(target), lastUsedAt: Timestamp.now() });
 }
 
 export async function issueCode(db: Firestore, c: Omit<CodeDoc, "expiresAt">): Promise<string> {
@@ -128,29 +138,46 @@ export type RotateResult =
  */
 export async function rotateRefreshToken(db: Firestore, refreshToken: string, clientId: string): Promise<RotateResult> {
   const h = sha256(refreshToken);
-  const current = await db.collection(GRANTS).where("refreshHash", "==", h).limit(1).get();
-  if (current.empty) {
-    const reused = await db.collection(GRANTS).where("prevHashes", "array-contains", h).limit(1).get();
-    if (!reused.empty) {
-      await reused.docs[0].ref.update({ revoked: true, revokedReason: "refresh_token_reuse", revokedAt: FieldValue.serverTimestamp() });
-      return { ok: false, reason: "reused" };
-    }
-    return { ok: false, reason: "unknown" };
-  }
-  const ref = current.docs[0].ref;
+  // Everything, including the lookup, runs in one transaction: two concurrent
+  // refreshes with the same token can't both succeed. The loser retries, finds
+  // the token in prevHashes and is treated as reuse (grant revoked), per the
+  // OAuth 2.1 refresh-token rotation rules.
   return db.runTransaction(async (tx): Promise<RotateResult> => {
-    const snap = await tx.get(ref);
-    const g = snap.data() as GrantDoc;
-    if (g.refreshHash !== h) return { ok: false, reason: "reused" };
+    const current = await tx.get(db.collection(GRANTS).where("refreshHash", "==", h).limit(1));
+    if (current.empty) {
+      const reused = await tx.get(db.collection(GRANTS).where("prevHashes", "array-contains", h).limit(1));
+      if (!reused.empty) {
+        tx.update(reused.docs[0].ref, { revoked: true, revokedReason: "refresh_token_reuse", revokedAt: FieldValue.serverTimestamp() });
+        return { ok: false, reason: "reused" };
+      }
+      return { ok: false, reason: "unknown" };
+    }
+    const doc = current.docs[0];
+    const g = doc.data() as GrantDoc;
     if (g.revoked) return { ok: false, reason: "revoked" };
     if (g.clientId !== clientId) return { ok: false, reason: "client_mismatch" };
     if (g.expiresAt.toMillis() < Date.now()) return { ok: false, reason: "expired" };
     const next = randomToken(32);
     const prevHashes = [...(g.prevHashes ?? []), h].slice(-20);
     const now = Timestamp.now();
-    tx.update(ref, { refreshHash: sha256(next), prevHashes, lastUsedAt: now });
-    return { ok: true, grantId: ref.id, grant: { ...g, refreshHash: sha256(next), prevHashes, lastUsedAt: now }, refreshToken: next };
+    tx.update(doc.ref, { refreshHash: sha256(next), prevHashes, lastUsedAt: now });
+    return { ok: true, grantId: doc.id, grant: { ...g, refreshHash: sha256(next), prevHashes, lastUsedAt: now }, refreshToken: next };
   });
+}
+
+/**
+ * Per-request check of an access token against its grant: the grant must
+ * exist, not be revoked or expired, and belong to the same user AND the same
+ * client the token was issued to, with no scope the grant doesn't hold.
+ */
+export function grantMatchesToken(
+  grant: Partial<GrantDoc> | undefined, claims: { uid: string; clientId: string; scopes: Scope[] },
+): boolean {
+  if (!grant || grant.revoked === true) return false;
+  if (grant.uid !== claims.uid || grant.clientId !== claims.clientId) return false;
+  if (grant.expiresAt && grant.expiresAt.toMillis() < Date.now()) return false;
+  const held = Array.isArray(grant.scopes) ? grant.scopes : [];
+  return claims.scopes.every((s) => held.includes(s));
 }
 
 export async function revokeGrant(db: Firestore, grantId: string, reason: string): Promise<void> {

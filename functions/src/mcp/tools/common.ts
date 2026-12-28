@@ -2,7 +2,8 @@ import { HttpsError } from "firebase-functions/v2/https";
 import { Firestore, Timestamp, FieldValue, DocumentData } from "firebase-admin/firestore";
 import { createHash } from "crypto";
 import { McpConfig, Scope } from "../config";
-import { AUDIT, IDEMPOTENCY } from "../store";
+import { AUDIT, AUDIT_RETENTION_DAYS, DAY_MS, IDEMPOTENCY, IDEMPOTENCY_RETENTION_DAYS } from "../collections";
+import { MCP_CALLABLES, McpCallableName } from "../callables";
 
 /** Who is calling. Built once from the verified access token; tools never take a user id as input. */
 export interface ToolContext {
@@ -43,11 +44,14 @@ export function requireScope(ctx: ToolContext, scope: Scope): void {
 }
 
 /**
- * Runs an existing callable (callables/*.ts) as the signed-in user, so MCP
- * tools reuse the exact validation and transactions the apps use.
+ * Runs one of the allowlisted app callables (../callables.ts) as the signed-in
+ * user, so MCP tools reuse the exact validation and transactions the apps use.
+ * Skips the onCall wrapper on purpose (OAuth replaces App Check and the ID
+ * token); see the warning in ../callables.ts before adding one.
  */
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-export async function runCallable<T>(fn: { run: (req: any) => unknown }, uid: string, data: Record<string, unknown>): Promise<T> {
+export async function runCallable<T>(name: McpCallableName, uid: string, data: Record<string, unknown>): Promise<T> {
+  const fn = MCP_CALLABLES[name] as unknown as { run: (req: unknown) => unknown } | undefined;
+  if (!fn || !Object.prototype.hasOwnProperty.call(MCP_CALLABLES, name)) throw new Error(`callable ${String(name)} is not allowed for MCP`);
   return (await fn.run({
     data,
     auth: { uid, token: { uid, firebase: { sign_in_provider: "mcp" } } },
@@ -150,15 +154,22 @@ export async function audit(ctx: ToolContext, tool: string, result: "ok" | "erro
       result,
       ...extra,
       createdAt: FieldValue.serverTimestamp(),
+      expiresAt: Timestamp.fromMillis(Date.now() + AUDIT_RETENTION_DAYS * DAY_MS),
     });
   } catch (e) {
     console.error("mcp audit write failed", { tool, uid: uidHash(ctx.uid), err: String(e) });
   }
 }
 
+/** A claimed-but-unfinished key older than this is treated as abandoned (crashed run) and can be reclaimed. */
+const IDEMPOTENCY_PENDING_MS = 2 * 60_000;
+
 /**
  * Idempotency for write tools: the same (user, tool, key) returns the stored
- * result instead of acting twice.
+ * result instead of acting twice. The key is CLAIMED in a transaction before
+ * the tool runs, so two parallel retries can't both act: the second sees the
+ * claim and gets IN_PROGRESS (or the stored result once the first finishes).
+ * A failed run releases its claim so the user can retry with the same key.
  */
 export async function withIdempotency(
   ctx: ToolContext, tool: string, key: string | undefined, run: () => Promise<Record<string, unknown>>,
@@ -167,10 +178,36 @@ export async function withIdempotency(
   if (!/^[A-Za-z0-9_.:-]{8,128}$/.test(key)) throw new ToolError("INVALID_ARGUMENT", "idempotency_key must be 8-128 letters, digits, or _ . : -");
   const id = createHash("sha256").update(`${ctx.uid}\u0000${tool}\u0000${key}`).digest("hex");
   const ref = ctx.db.collection(IDEMPOTENCY).doc(id);
-  const prior = await ref.get();
-  if (prior.exists) return { ...(prior.get("result") as Record<string, unknown>), replayed: true };
-  const result = await run();
-  await ref.set({ uid: ctx.uid, tool, result: dropUndefined(result), createdAt: FieldValue.serverTimestamp() });
+  const expiresAt = () => Timestamp.fromMillis(Date.now() + IDEMPOTENCY_RETENTION_DAYS * DAY_MS);
+
+  const claim = await ctx.db.runTransaction(async (tx) => {
+    const snap = await tx.get(ref);
+    if (snap.exists) {
+      if (snap.get("state") !== "pending" && snap.get("result") !== undefined) {
+        return { replay: snap.get("result") as Record<string, unknown> };
+      }
+      const claimedAt = toDate(snap.get("claimedAt"))?.getTime() ?? 0;
+      if (Date.now() - claimedAt < IDEMPOTENCY_PENDING_MS) return { busy: true as const };
+    }
+    tx.set(ref, { uid: ctx.uid, tool, state: "pending", claimedAt: Timestamp.now(), expiresAt: expiresAt() });
+    return { claimed: true as const };
+  });
+  if ("replay" in claim) return { ...claim.replay, replayed: true };
+  if ("busy" in claim) {
+    throw new ToolError("IN_PROGRESS", "That request is already being processed. Check again in a moment instead of retrying.");
+  }
+
+  let result: Record<string, unknown>;
+  try {
+    result = await run();
+  } catch (e) {
+    await ref.delete().catch(() => undefined);
+    throw e;
+  }
+  await ref.set({
+    uid: ctx.uid, tool, state: "done", result: dropUndefined(result),
+    createdAt: FieldValue.serverTimestamp(), expiresAt: expiresAt(),
+  });
   return result;
 }
 

@@ -4,8 +4,9 @@ import { Firestore } from "firebase-admin/firestore";
 import { ACCESS_TOKEN_TTL_SECONDS, ALL_SCOPES, DEFAULT_SCOPES, McpConfig, SCOPES, Scope, parseScopes } from "./config";
 import {
   consumeCode, createGrant, getClient, issueCode, registerClient, revokeByRefreshToken, revokeGrant,
-  rotateRefreshToken, validRedirectUri,
+  rotateRefreshToken, touchClient, validRedirectUri,
 } from "./store";
+import { identifyClient, safeClientName } from "./clientTrust";
 import { pkceMatches, signAccessToken } from "./tokens";
 import { errorPage, loginPage } from "./loginPage";
 
@@ -90,8 +91,8 @@ export async function handleRegister(deps: OAuthDeps, req: Request, res: Respons
   if (!Array.isArray(grantTypes) || grantTypes.some((g) => g !== "authorization_code" && g !== "refresh_token")) {
     return oauthError(res, 400, "invalid_client_metadata", "Unsupported grant_types.");
   }
-  const rawName = typeof b.client_name === "string" ? b.client_name : "MCP client";
-  const name = rawName.replace(/[\u0000-\u001f\u007f]/g, "").trim().slice(0, 80) || "MCP client";
+  // Self-chosen and unverified: no "TournMate"/"official", no known brand unless it redirects to that brand's host.
+  const name = safeClientName(b.client_name, uris as string[]);
   const clientUri = typeof b.client_uri === "string" && validRedirectUri(b.client_uri) ? b.client_uri : null;
   const { clientId, doc } = await registerClient(deps.db, name, uris as string[], clientUri);
   noStore(res);
@@ -167,7 +168,7 @@ export async function handleAuthorizeGet(deps: OAuthDeps, req: Request, res: Res
   }
   const p = check.p;
   const { html, csp } = loginPage({
-    clientName: p.clientName,
+    client: identifyClient(p.clientName, p.redirectUri),
     scopes: p.scopes,
     params: {
       response_type: "code",
@@ -253,6 +254,7 @@ export async function handleToken(deps: OAuthDeps, req: Request, res: Response):
     const resource = field(req, "resource");
     if (resource && resource !== c.resource) return oauthError(res, 400, "invalid_target", "Resource mismatch.");
     const { grantId, refreshToken } = await createGrant(deps.db, { uid: c.uid, clientId, clientName: client.clientName, scopes: c.scopes });
+    await touchClient(deps.db, clientId, client);
     const at = await signAccessToken(deps.cfg, { uid: c.uid, clientId, grantId, scopes: c.scopes });
     return tokenResponse(res, at, refreshToken, c.scopes);
   }
@@ -274,6 +276,7 @@ export async function handleToken(deps: OAuthDeps, req: Request, res: Response):
       if (asked.some((s) => !scopes.includes(s))) return oauthError(res, 400, "invalid_scope", "Can't widen scopes on refresh.");
       scopes = asked;
     }
+    await touchClient(deps.db, clientId, client);
     const at = await signAccessToken(deps.cfg, { uid: r.grant.uid, clientId, grantId: r.grantId, scopes });
     return tokenResponse(res, at, r.refreshToken, scopes);
   }

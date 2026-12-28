@@ -37,7 +37,7 @@ export const TOOLS: ToolDef[] = [
   {
     name: "search_open_play",
     title: "Search open play",
-    description: "Find upcoming TournMate open-play sessions, optionally near a point, by sport, date range, skill level or game type. Paginate with nextCursor." + UGC_NOTE,
+    description: "Find upcoming PUBLIC TournMate open-play sessions (private invite-only sessions are never listed), optionally near a point, by sport, date range, skill level or game type. Paginate with nextCursor." + UGC_NOTE,
     scope: "openplay:read",
     write: false,
     input: {
@@ -75,7 +75,7 @@ export const TOOLS: ToolDef[] = [
   {
     name: "host_open_play",
     title: "Host open play",
-    description: "Two steps. 1) Call with the session details to create a DRAFT and get a preview + draft_id. 2) Show the preview to the user and, only after they confirm, call again with { draft_id, publish: true } to publish it. Hosts can have up to 3 upcoming sessions.",
+    description: "Two steps. 1) Call with the session details to create a DRAFT and get a preview + draft_id. 2) Show the preview to the user and, only after they confirm, call again with { draft_id, publish: true } to publish it. Hosts can have up to 3 upcoming sessions (public and private together). Set visibility \"private\" for an invite-only session: it never appears in search, and publishing returns an invite code and link for the host to share. Ask the user whether they want it public or private if they haven't said.",
     scope: "openplay:write",
     write: true,
     input: {
@@ -87,6 +87,7 @@ export const TOOLS: ToolDef[] = [
       duration_minutes: z.number().int().min(15).max(240).optional(), courts: z.number().int().min(1).max(4).optional(),
       game_type: z.enum(["any", "singles", "doubles", "mixed"]).optional(), skill_level: z.string().max(40).optional(),
       notes: z.string().max(2000).optional(), cost_per_person: z.number().min(0).max(1000).optional(), currency: z.string().max(3).optional(),
+      visibility: z.enum(["public", "private"]).optional().describe("public (default): anyone can find and join. private: invite-only, host shares a code/link."),
     },
     run: hostOpenPlay,
   },
@@ -121,7 +122,7 @@ export const TOOLS: ToolDef[] = [
   {
     name: "join_open_play",
     title: "Join open play",
-    description: "Join an open-play session. Returns confirmed or waitlisted (with position). Confirm with the user first.",
+    description: "Join an open-play session. Returns confirmed or waitlisted (with position). Private sessions work only if the host already invited this player in the app (otherwise NOT_INVITED: ask the host for the invite link and join in the app). Confirm with the user first.",
     scope: "openplay:write",
     write: true,
     input: { session_id: id, idempotency_key: idem },
