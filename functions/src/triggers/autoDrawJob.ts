@@ -11,6 +11,7 @@ import {
   usesRandomPairing,
 } from "../services/draw/actions";
 import { notifyUids } from "../services/draw/notify";
+import { accountUidFor } from "../services/family";
 import { Entry, loadDrawState, registrationDeadline, tournamentInfo } from "../services/draw/tournament";
 
 /** Only deadlines this recent are drawn automatically (older ones are the organizer's call). */
@@ -27,11 +28,14 @@ function sameInstant(a: Timestamp | undefined, b: Date): boolean {
   return a instanceof Timestamp && a.toMillis() === b.getTime();
 }
 
-/** Auth uids of everyone on these entries. */
-function uidsOf(entries: Entry[]): string[] {
-  return entries.flatMap((e) => [e.player, e.partner, ...e.roster])
-    .map((p) => p?.firebaseUid)
-    .filter((u): u is string => typeof u === "string" && u.length > 0);
+/** Auth uids of everyone on these entries (a junior's parent for kid entries). */
+async function uidsOf(db: Firestore, entries: Entry[]): Promise<string[]> {
+  const out: string[] = [];
+  for (const p of entries.flatMap((e) => [e.player, e.partner, ...e.roster])) {
+    const uid = await accountUidFor(db, p, p?.id);
+    if (uid && !out.includes(uid)) out.push(uid);
+  }
+  return out;
 }
 
 /**
@@ -153,7 +157,7 @@ export async function autoDrawTournament(db: Firestore, tournamentId: string): P
       type: "draw_generated", tournamentId: tid, title: "The draw is out 🎉",
       body: `Registration for ${title} has closed and the draw was generated with ${teams} entries.`,
     });
-    await notifyUids(db, uidsOf(state.formedTeams), {
+    await notifyUids(db, await uidsOf(db, state.formedTeams), {
       type: "draw_generated", tournamentId: tid, title: "The draw is out 🎉",
       body: `The draw for ${title} is out. Check your first match!`,
     });
@@ -161,7 +165,7 @@ export async function autoDrawTournament(db: Firestore, tournamentId: string): P
 
   // 3. Players still without a partner.
   if (unpaired.length > 0) {
-    await notifyUids(db, uidsOf(unpaired), {
+    await notifyUids(db, await uidsOf(db, unpaired), {
       type: "pairing_unmatched", tournamentId: tid, title: "No partner found",
       body: `We couldn't find you a partner for ${title}, so you aren't in the draw. Contact the organizer.`,
     });

@@ -4,6 +4,8 @@ import { getFirestore } from "firebase-admin/firestore";
 import { TournamentDoc, RegistrationDoc, PlayerDoc, registrationPlayerIds } from "../types";
 import { sendToPlayer } from "../services/notifications";
 import { deviceTokenFor } from "../services/playerPrivate";
+import { isJunior } from "../services/family";
+import { notifyPlayer } from "../services/notifyPlayer";
 
 /**
  * Fires when a tournament document is updated.
@@ -44,6 +46,15 @@ export const onTournamentCancelled = onDocumentUpdated(
       if (!playerDoc.exists) continue;
 
       const player = playerDoc.data() as PlayerDoc;
+      if (isJunior(player)) {
+        await notifyPlayer(db, player, {
+          type: "tournament_cancelled",
+          title: "Tournament Cancelled",
+          body: `${after.title} has been cancelled by the organizer.`,
+          data: { tournamentId },
+        }, playerDoc.id);
+        continue;
+      }
 
       // Write inbox notification doc
       if (player.firebaseUid) {

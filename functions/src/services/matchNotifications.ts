@@ -4,6 +4,8 @@ import { MatchDoc, PlayerDoc, RegistrationDoc, TournamentDoc, registrationPlayer
 import { sendToPlayer } from "./notifications";
 import { playerForUid } from "./identity";
 import { deviceTokenFor } from "./playerPrivate";
+import { accountUidFor, isJunior } from "./family";
+import { notifyPlayer } from "./notifyPlayer";
 
 /**
  * Score notifications: inbox doc (`notifications`, by auth uid) plus a push
@@ -33,6 +35,15 @@ async function notifyPlayers(
     const player = await loadPlayer(db, pid);
     if (!player) continue;
     if (skipUid && player.firebaseUid === skipUid) continue;
+    if (isJunior(player)) {
+      // My Family: the parent hears about their kid's match ("Maya: …").
+      if (skipUid && (await accountUidFor(db, player, pid)) === skipUid) continue;
+      await notifyPlayer(db, player, {
+        type: message.type, title: message.title, body: message.body,
+        data: { tournamentId: message.tournamentId, matchId: message.matchId },
+      }, pid);
+      continue;
+    }
     if (player.firebaseUid) {
       await db.collection("notifications").add({
         recipientId: player.firebaseUid,

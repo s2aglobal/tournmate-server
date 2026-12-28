@@ -18,7 +18,13 @@ export const onRegistrationWrittenMemberUids = onDocumentWritten(
     const db = getFirestore();
     const uids = await memberUidsFor(db, after.data()!);
     if (!sameMembers(after.get("memberUids"), uids)) {
-      await after.ref.update({ memberUids: uids });
+      try {
+        await after.ref.update({ memberUids: uids });
+      } catch (err) {
+        // Deleted while we read the players (withdrawn): nothing to sync.
+        if ((err as { code?: number }).code === 5) return;
+        throw err;
+      }
       return; // the update re-fires this trigger, which syncs the matches
     }
     const before = event.data?.before;

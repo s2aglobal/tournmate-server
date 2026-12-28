@@ -57,6 +57,8 @@ export type FailReason =
   | "ADULT_REQUIRED"
   | "KID_LIMIT"
   | "KID_AGE_RANGE"
+  | "PARTNER_NOT_ALLOWED"
+  | "KIDS_JUNIOR_ONLY"
   | "INVALID_NAME"
   | "CONSENT_REQUIRED"
   | "NOT_YOUR_KID"

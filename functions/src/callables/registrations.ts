@@ -10,6 +10,9 @@ import {
 } from "./shared";
 import { PlayerRef, playerById, resolveDocId, sameId } from "../services/identity";
 import { notifyPlayer } from "../services/notifyPlayer";
+import {
+  FAMILY_MEMBERS, accountUidFor, actingPlayer, ageThisYear, isJunior, requireFamilyEnabled,
+} from "../services/family";
 import { dobFor } from "../services/playerPrivate";
 import {
   TeamRoles, isPlayingRole, normalizeRoles, roleKey, rolesFromFirestore, rolesToFirestore, rosterKeys,
@@ -18,6 +21,7 @@ import {
 import { resolveCricketRules } from "../services/cricket";
 import { loadDrawState } from "../services/draw/tournament";
 import { finishIsFinal, isTournamentFinished } from "../services/tournamentProgress";
+import { HttpsError } from "firebase-functions/v2/https";
 import {
   AGE_GROUP_RULES, AgeGroup, TournamentDoc, TournamentFormat, isAgeEligible, isSinglesFormat, parseSportType,
 } from "../types";
@@ -143,8 +147,76 @@ function maxParticipants(t: TournamentDoc): number | null {
   }
 }
 
-/** Age-group check. Reads the caller's DOB (private first, then legacy public) in `tx`. */
-async function checkAge(db: Firestore, tx: Transaction, t: TournamentDoc, me: PlayerRef): Promise<void> {
+/**
+ * Who a call acts for: the caller, or with `forPlayerId` a kid they manage
+ * (My Family, family-design.md §8.5). Old apps never send it.
+ */
+interface Acting {
+  me: PlayerRef;
+  isKid: boolean;
+  birthYear?: number;
+  /** The signed-in account's own player. */
+  account: PlayerRef;
+}
+
+async function actingFor(db: Firestore, tx: Transaction, uid: string, d: Data): Promise<Acting> {
+  const forPlayerId = optionalString(d, "forPlayerId", 64)?.trim() || undefined;
+  if (!forPlayerId) {
+    const me = await requirePlayer(db, uid, tx);
+    return { me, isKid: false, account: me };
+  }
+  const a = await actingPlayer(db, uid, forPlayerId, tx);
+  if (a.isKid) await requireFamilyEnabled(db, uid, tx);
+  return { me: a.player, isKid: a.isKid, birthYear: a.birthYear, account: a.me };
+}
+
+/** u12…u19: an upper age limit and no lower one. Kids enter only these. */
+export function isJuniorGroup(ageGroup: AgeGroup): boolean {
+  const r = AGE_GROUP_RULES[ageGroup];
+  return !!r && r.min === undefined && r.max !== undefined && r.max <= 19;
+}
+
+/** Junior divisions go by birth year: the age reached in the tournament's year. */
+function tournamentYear(t: TournamentDoc): number {
+  return t.date instanceof Timestamp ? t.date.toDate().getUTCFullYear() : new Date().getUTCFullYear();
+}
+
+/** "Under 13 in 2027" for junior groups, else null. */
+export function juniorRule(t: TournamentDoc): string | null {
+  const ageGroup = (t.ageGroupRaw || "open") as AgeGroup;
+  if (!isJuniorGroup(ageGroup)) return null;
+  return `Under ${AGE_GROUP_RULES[ageGroup].max} in ${tournamentYear(t)}`;
+}
+
+function firstName(p: PlayerRef): string {
+  return String(p.data.name || "This player").split(" ")[0];
+}
+
+/** A kid's birth-year age check (KIDS_JUNIOR_ONLY / AGE_OUT_OF_RANGE). */
+function checkKidAge(t: TournamentDoc, kid: PlayerRef, birthYear: number): void {
+  const ageGroup = (t.ageGroupRaw || "open") as AgeGroup;
+  if (!isJuniorGroup(ageGroup)) {
+    fail("failed-precondition", "KIDS_JUNIOR_ONLY", "Kids can enter junior age-group events only. This one is for adults.");
+  }
+  const year = tournamentYear(t);
+  const age = ageThisYear(birthYear, year);
+  if (!isAgeEligible(age, ageGroup)) {
+    fail("failed-precondition", "AGE_OUT_OF_RANGE",
+      `${firstName(kid)} turns ${age} in ${year}. This event is for under ${AGE_GROUP_RULES[ageGroup].max}s.`);
+  }
+}
+
+/** A junior stub's birth year from its family doc (read in `tx`). */
+async function birthYearOf(db: Firestore, tx: Transaction, kid: PlayerRef): Promise<number | undefined> {
+  const snap = await tx.get(db.collection(FAMILY_MEMBERS).doc(kid.id.toUpperCase()));
+  const y = snap.get("birthYear");
+  return typeof y === "number" ? y : undefined;
+}
+
+/** Age-group check for whoever the call acts for. Adults: DOB (private first, then legacy public) in `tx`. */
+async function checkAge(db: Firestore, tx: Transaction, t: TournamentDoc, a: Acting): Promise<void> {
+  if (a.isKid) return checkKidAge(t, a.me, a.birthYear!);
+  const me = a.me;
   const ageGroup = (t.ageGroupRaw || "open") as AgeGroup;
   if (ageGroup === "open" || !AGE_GROUP_RULES[ageGroup]) return;
   const dob = await dobFor(db, me, tx);
@@ -159,6 +231,29 @@ async function checkAge(db: Firestore, tx: Transaction, t: TournamentDoc, me: Pl
   if (m < 0 || (m === 0 && today.getDate() < birth.getDate())) age--;
   if (!isAgeEligible(age, ageGroup)) {
     fail("failed-precondition", "INVALID_ARGUMENT", `This tournament's age group doesn't include your age (${age}).`);
+  }
+}
+
+const KID_PAIR_MESSAGE = "Kids can partner another kid, or their own parent or guardian.";
+
+/** A junior pairs with another junior, or with the adult who manages them (PARTNER_NOT_ALLOWED). */
+async function checkPair(db: Firestore, tx: Transaction, a: PlayerRef, b: PlayerRef): Promise<void> {
+  const ja = isJunior(a.data);
+  if (ja === isJunior(b.data)) return;
+  const [kid, adult] = ja ? [a, b] : [b, a];
+  const parentUid = await accountUidFor(db, kid.data, kid.id, tx);
+  if (!parentUid || parentUid !== adult.data.firebaseUid) fail("failed-precondition", "PARTNER_NOT_ALLOWED", KID_PAIR_MESSAGE);
+}
+
+/**
+ * Naming a junior as partner directly needs them in the caller's family.
+ * Another family's kid joins through joinAsPartner (their parent opts in).
+ */
+async function checkPickedJunior(db: Firestore, tx: Transaction, uid: string, p: PlayerRef): Promise<void> {
+  if (!isJunior(p.data)) return;
+  if ((await accountUidFor(db, p.data, p.id, tx)) !== uid) {
+    fail("failed-precondition", "PARTNER_NOT_ALLOWED",
+      "You can add your own kids as partners. Another family's kid can join your entry from the Teams tab.");
   }
 }
 
@@ -192,6 +287,7 @@ async function readRoster(ctx: Ctx, ids: string[]): Promise<PlayerRef[]> {
     if (out.some((p) => sameId(p.id, id))) continue;
     const p = await playerById(ctx.db, id, ctx.tx);
     if (!p) fail("invalid-argument", "INVALID_ARGUMENT", "A player on the roster no longer exists.");
+    if (isJunior(p.data)) fail("failed-precondition", "PARTNER_NOT_ALLOWED", "Kids can't be on team rosters yet.");
     out.push(p);
   }
   return out;
@@ -258,10 +354,12 @@ function roleUpdate(roles: TeamRoles): DocumentData {
   return out;
 }
 
-function uidsOf(players: Array<PlayerRef | null | undefined>): string[] {
+/** Account uids for `memberUids`: each player's own, or a junior's parent (read in `tx`, before any write). */
+async function uidsFor(db: Firestore, tx: Transaction, players: Array<PlayerRef | null | undefined>): Promise<string[]> {
   const out: string[] = [];
   for (const p of players) {
-    const uid = p?.data.firebaseUid;
+    if (!p) continue;
+    const uid = await accountUidFor(db, p.data, p.id, tx);
     if (uid && !out.includes(uid)) out.push(uid);
   }
   return out;
@@ -300,9 +398,11 @@ function isTeamEntry(reg: DocumentData): boolean {
 // ─── register ───────────────────────────────────────────
 
 /**
- * register({ tournamentId, partnerId?, team?: { teamId?, teamName, rosterIds,
+ * register({ tournamentId, forPlayerId?, partnerId?, team?: { teamId?, teamName, rosterIds,
  *   guestNames?, captainId?, viceCaptainId?, keeperId?, playerRoles? } })
  *   -> { registrationId }
+ * forPlayerId: a kid the caller manages enters (junior age groups only, by
+ * birth year; partner a sibling or the caller; no team entries).
  */
 export const register = onCall(CALLABLE_OPTS, async (req) => {
   const uid = requireUid(req);
@@ -320,7 +420,8 @@ export const register = onCall(CALLABLE_OPTS, async (req) => {
   await db.runTransaction(async (tx) => {
     const ctx = { db, tx };
     const t = await getTournament(ctx, tournamentId);
-    const me = await requirePlayer(db, uid, tx);
+    const acting = await actingFor(db, tx, uid, d);
+    const me = acting.me;
     const regs = await registrationsFor(ctx, t.id);
     const hasDraw = await drawExists(ctx, t.id);
 
@@ -348,11 +449,13 @@ export const register = onCall(CALLABLE_OPTS, async (req) => {
       partner = await playerById(db, partnerIdRaw, tx);
       if (!partner) fail("not-found", "NOT_FOUND", "That partner no longer exists.");
     }
+    const partnerBirthYear = partner && isJunior(partner.data) ? await birthYearOf(db, tx, partner) : undefined;
 
     // Checks.
     if (t.data.statusRaw !== "cancelled" && hasDraw) fail("failed-precondition", "REG_CLOSED", DRAW_MADE_REG_CLOSED);
     requireOpen(t.data);
-    await checkAge(db, tx, t.data, me);
+    if (acting.isKid && team) fail("failed-precondition", "SPORT_NOT_ALLOWED", "Kids can't enter teams yet.");
+    await checkAge(db, tx, t.data, acting);
     if (isCricket(t.data) && !team) {
       fail("failed-precondition", "SPORT_NOT_ALLOWED", "Cricket tournaments take team entries. Register a team.");
     }
@@ -394,7 +497,7 @@ export const register = onCall(CALLABLE_OPTS, async (req) => {
       if (rosterIds.length > 0) doc.rosterIds = rosterIds;
       if (guestNames.length > 0) doc.guestNames = guestNames;
       Object.assign(doc, rolesToFirestore(roles));
-      doc.memberUids = uidsOf([me, ...roster]);
+      doc.memberUids = await uidsFor(db, tx, [me, ...roster]);
       tx.set(lockRef!, { tournamentId: t.id, playerId: me.id, registrationId });
       for (const p of roster) {
         if (sameId(p.id, me.id)) continue;
@@ -412,13 +515,73 @@ export const register = onCall(CALLABLE_OPTS, async (req) => {
           fail("already-exists", "ALREADY_REGISTERED", `${partner.data.name || "Your partner"} is already registered.`);
         }
         checkMixedPair(format, me, partner);
+        await checkPickedJunior(db, tx, uid, partner);
+        await checkPair(db, tx, me, partner);
+        if (isJunior(partner.data)) {
+          if (partnerBirthYear === undefined) fail("failed-precondition", "PARTNER_NOT_ALLOWED", KID_PAIR_MESSAGE);
+          checkKidAge(t.data, partner, partnerBirthYear);
+        }
         doc.partnerId = partner.id;
       }
-      doc.memberUids = uidsOf([me, partner]);
+      doc.memberUids = await uidsFor(db, tx, [me, partner]);
     }
     tx.set(db.collection("registrations").doc(registrationId), doc);
   });
   return { registrationId };
+});
+
+// ─── previewEntry ───────────────────────────────────────
+
+/**
+ * previewEntry({ tournamentId, forPlayerId? }) -> { eligible, reason?, reasonCode?,
+ *   ageRule, ageNote?, drawName }
+ * Read-only. Feeds the eligibility box and draw-name preview in the apps'
+ * Who's playing? step (family-design.md F9). Runs the same checks as
+ * register for a solo entry; `reason` is register's message.
+ */
+export const previewEntry = onCall(CALLABLE_OPTS, async (req) => {
+  const uid = requireUid(req);
+  const d = dataOf(req);
+  const tournamentId = requireString(d, "tournamentId", 64);
+  const db = getFirestore();
+  return db.runTransaction(async (tx) => {
+    const ctx = { db, tx };
+    const t = await getTournament(ctx, tournamentId);
+    const acting = await actingFor(db, tx, uid, d);
+    const regs = await registrationsFor(ctx, t.id);
+    const hasDraw = await drawExists(ctx, t.id);
+    const ageRule = juniorRule(t.data);
+    const year = tournamentYear(t.data);
+    const ageNote = acting.isKid && acting.birthYear !== undefined
+      ? `${firstName(acting.me)} turns ${ageThisYear(acting.birthYear, year)} in ${year}` : undefined;
+    let reason: string | undefined;
+    let reasonCode: string | undefined;
+    try {
+      if (t.data.statusRaw !== "cancelled" && hasDraw) fail("failed-precondition", "REG_CLOSED", DRAW_MADE_REG_CLOSED);
+      requireOpen(t.data);
+      if (acting.isKid && isCricket(t.data)) fail("failed-precondition", "SPORT_NOT_ALLOWED", "Kids can't enter teams yet.");
+      await checkAge(db, tx, t.data, acting);
+      const held = entryHolding(regs, acting.me.id);
+      if (held) {
+        fail("already-exists", "ALREADY_REGISTERED", acting.isKid
+          ? `${firstName(acting.me)} is already registered for this tournament.`
+          : "You're already registered for this tournament.");
+      }
+      const max = maxParticipants(t.data);
+      if (max !== null && regs.length >= max) fail("resource-exhausted", "REG_FULL", "This tournament is full.");
+    } catch (err) {
+      if (!(err instanceof HttpsError)) throw err;
+      reason = err.message;
+      reasonCode = (err.details as { reason?: string } | undefined)?.reason;
+    }
+    return {
+      eligible: reason === undefined,
+      ...(reason !== undefined ? { reason, reasonCode } : {}),
+      ageRule,
+      ...(ageNote ? { ageNote } : {}),
+      drawName: String(acting.me.data.name || ""),
+    };
+  });
 });
 
 function checkMixedPair(format: TournamentFormat, a: PlayerRef, b: PlayerRef): void {
@@ -435,13 +598,14 @@ function checkMixedPair(format: TournamentFormat, a: PlayerRef, b: PlayerRef): v
 // ─── withdraw ───────────────────────────────────────────
 
 /**
- * withdraw({ registrationId }) -> { result: "deleted" | "partnerCleared" | "leftRoster" }
+ * withdraw({ registrationId, forPlayerId? }) -> { result: "deleted" | "partnerCleared" | "leftRoster" }
  * Registrant or organizer deletes the entry (and its team lock); a partner
  * leaves (partnerId cleared); a roster player removes themself.
  */
 export const withdraw = onCall(CALLABLE_OPTS, async (req) => {
   const uid = requireUid(req);
-  const registrationId = requireString(dataOf(req), "registrationId", 64);
+  const d = dataOf(req);
+  const registrationId = requireString(d, "registrationId", 64);
   const db = getFirestore();
 
   const result = await db.runTransaction(async (tx) => {
@@ -449,7 +613,7 @@ export const withdraw = onCall(CALLABLE_OPTS, async (req) => {
     const regSnap = await getRegistration(ctx, registrationId);
     const reg = regSnap.data();
     const t = await getTournament(ctx, reg.tournamentId);
-    const me = await requirePlayer(db, uid, tx);
+    const me = (await actingFor(db, tx, uid, d)).me;
     const hasDraw = await drawExists(ctx, t.id);
     // Team locks (whoever entered + roster), read before any write.
     const locks = isTeamEntry(reg)
@@ -466,7 +630,7 @@ export const withdraw = onCall(CALLABLE_OPTS, async (req) => {
         const p = await playerById(db, id, tx);
         if (p) out.push(p);
       }
-      return uidsOf(out);
+      return uidsFor(db, tx, out);
     };
 
     const isRegistrant = sameId(reg.playerId, me.id);
@@ -507,25 +671,34 @@ export const withdraw = onCall(CALLABLE_OPTS, async (req) => {
 // ─── joinAsPartner ──────────────────────────────────────
 
 /**
- * joinAsPartner({ registrationId }) -> { registrationId }
- * Caller becomes the partner on an open doubles registration. If the caller
- * had their own solo entry it is removed; if they partnered someone else
- * they leave that entry.
+ * joinAsPartner({ registrationId, forPlayerId? }) -> { registrationId }
+ * Caller (or a kid they manage) becomes the partner on an open doubles
+ * registration. If they had their own solo entry it is removed; if they
+ * partnered someone else they leave that entry. Kids pair with kids (any
+ * family: this is how two families partner up) or their own parent. The
+ * registrant (a junior's parent) is told.
  */
 export const joinAsPartner = onCall(CALLABLE_OPTS, async (req) => {
   const uid = requireUid(req);
-  const registrationId = requireString(dataOf(req), "registrationId", 64);
+  const d = dataOf(req);
+  const registrationId = requireString(d, "registrationId", 64);
   const db = getFirestore();
 
-  await db.runTransaction(async (tx) => {
+  const joined = await db.runTransaction(async (tx) => {
     const ctx = { db, tx };
     const regSnap = await getRegistration(ctx, registrationId);
     const reg = regSnap.data();
     const t = await getTournament(ctx, reg.tournamentId);
-    const me = await requirePlayer(db, uid, tx);
+    const acting = await actingFor(db, tx, uid, d);
+    const me = acting.me;
     const regs = await registrationsFor(ctx, t.id);
     const hasDraw = await drawExists(ctx, t.id);
     const registrant = await playerById(db, reg.playerId, tx);
+    // The caller's current entry and everyone's account uids, read before any write.
+    const mine = entryHolding(regs, me.id, regSnap.id);
+    const leftBehind = mine && sameId(mine.get("partnerId"), me.id) ? await playerById(db, mine.get("playerId"), tx) : null;
+    const leftBehindUids = await uidsFor(db, tx, [leftBehind]);
+    const pairUids = await uidsFor(db, tx, [registrant, me]);
 
     const format = t.data.formatRaw as TournamentFormat;
     if (isCricket(t.data) || isTeamEntry(reg) || isSinglesFormat(format)) {
@@ -534,41 +707,52 @@ export const joinAsPartner = onCall(CALLABLE_OPTS, async (req) => {
     if (t.data.statusRaw !== "cancelled" && hasDraw) fail("failed-precondition", "DRAW_EXISTS", DRAW_MADE_REG_CLOSED);
     requireOpen(t.data);
     if (sameId(reg.playerId, me.id)) fail("invalid-argument", "INVALID_ARGUMENT", "You can't partner yourself.");
-    if (sameId(reg.partnerId, me.id)) return;
+    if (sameId(reg.partnerId, me.id)) return null;
     if (typeof reg.partnerId === "string" && reg.partnerId.length > 0) {
       fail("failed-precondition", "REG_FULL", "That player already has a partner.");
     }
-    await checkAge(db, tx, t.data, me);
+    await checkAge(db, tx, t.data, acting);
     if (!registrant) fail("not-found", "NOT_FOUND", "That player no longer exists.");
     checkMixedPair(format, registrant, me);
+    await checkPair(db, tx, registrant, me);
 
-    // The caller's current entry, if any.
-    const mine = entryHolding(regs, me.id, regSnap.id);
     if (mine) {
       const m = mine.data();
       if (sameId(m.playerId, me.id) && !m.partnerId) {
         tx.delete(mine.ref); // solo entry merges into this one
       } else if (sameId(m.partnerId, me.id)) {
-        const leftBehind = await playerById(db, m.playerId, tx);
-        tx.update(mine.ref, { partnerId: FieldValue.delete(), memberUids: uidsOf([leftBehind]) });
+        tx.update(mine.ref, { partnerId: FieldValue.delete(), memberUids: leftBehindUids });
       } else {
         fail("already-exists", "ALREADY_REGISTERED", "You're already on a team in this tournament. Withdraw first.");
       }
     }
-    tx.update(regSnap.ref, { partnerId: me.id, memberUids: uidsOf([registrant, me]) });
+    tx.update(regSnap.ref, { partnerId: me.id, memberUids: pairUids });
+    return { t, registrant, me };
   });
+
+  if (joined && joined.registrant.data.firebaseUid !== uid) {
+    const name = joined.t.data.title ? `"${joined.t.data.title}"` : "the tournament";
+    await notifyPlayer(db, joined.registrant.data, {
+      type: "partner_added",
+      title: "New Partner 🤝",
+      body: `${joined.me.data.name || "A player"} is now your partner in ${name}.`,
+      data: { tournamentId: joined.t.id, registrationId },
+    }, joined.registrant.id);
+  }
   return { registrationId };
 });
 
 // ─── changePartner ──────────────────────────────────────
 
 /**
- * changePartner({ registrationId, partnerId }) -> { registrationId }
+ * changePartner({ registrationId, partnerId, forPlayerId? }) -> { registrationId }
  * Registrant or organizer sets or swaps the partner on a doubles entry until
  * the draw is made. If the new partner has their own solo entry (no partner)
  * it merges into this one: deleted, with any lock, in the same transaction
  * (as the apps' "pick partner" from the solo list always allowed). A partner
  * already in a pair or team is refused. Old and new partner are told.
+ * Kids (forPlayerId) follow the pairing rules: another kid, or the parent;
+ * only the organizer can name another family's kid.
  */
 export const changePartner = onCall(CALLABLE_OPTS, async (req) => {
   const uid = requireUid(req);
@@ -582,11 +766,13 @@ export const changePartner = onCall(CALLABLE_OPTS, async (req) => {
     const regSnap = await getRegistration(ctx, registrationId);
     const reg = regSnap.data();
     const t = await getTournament(ctx, reg.tournamentId);
-    const me = await requirePlayer(db, uid, tx);
+    const me = (await actingFor(db, tx, uid, d)).me;
     const regs = await registrationsFor(ctx, t.id);
     const hasDraw = await drawExists(ctx, t.id);
     const registrant = await playerById(db, reg.playerId, tx);
     const partner = await playerById(db, partnerId, tx);
+    const pairUids = await uidsFor(db, tx, [registrant, partner]);
+    const partnerBirthYear = partner && isJunior(partner.data) ? await birthYearOf(db, tx, partner) : undefined;
     const oldPartner = typeof reg.partnerId === "string" && reg.partnerId
       ? await playerById(db, reg.partnerId, tx) : null;
     // The new partner's current entry (and its lock, if any), read before any write.
@@ -620,13 +806,19 @@ export const changePartner = onCall(CALLABLE_OPTS, async (req) => {
       }
     }
     checkMixedPair(format, registrant, partner);
+    if (!organizer) await checkPickedJunior(db, tx, uid, partner);
+    await checkPair(db, tx, registrant, partner);
+    if (isJunior(partner.data)) {
+      if (partnerBirthYear === undefined) fail("failed-precondition", "PARTNER_NOT_ALLOWED", KID_PAIR_MESSAGE);
+      checkKidAge(t.data, partner, partnerBirthYear);
+    }
     if (mergeSolo && partnerEntry) {
       tx.delete(partnerEntry.ref); // their solo entry merges into this one
       if (partnerLockRef && partnerLock?.exists && sameId(partnerLock.get("registrationId"), partnerEntry.id)) {
         tx.delete(partnerLockRef);
       }
     }
-    tx.update(regSnap.ref, { partnerId: partner.id, memberUids: uidsOf([registrant, partner]) });
+    tx.update(regSnap.ref, { partnerId: partner.id, memberUids: pairUids });
     return { id: regSnap.id, changed: true, t, partner, oldPartner };
   });
 
@@ -638,14 +830,14 @@ export const changePartner = onCall(CALLABLE_OPTS, async (req) => {
       title: "New Partner 🤝",
       body: `You've been added as a partner in ${name}.`,
       data,
-    });
+    }, result.partner.id);
     if (result.oldPartner && !sameId(result.oldPartner.id, result.partner.id)) {
       await notifyPlayer(db, result.oldPartner.data, {
         type: "partner_removed",
         title: "Partner Changed",
         body: `You're no longer partnered in ${name}.`,
         data,
-      });
+      }, result.oldPartner.id);
     }
   }
   return { registrationId: result.id };
@@ -695,6 +887,7 @@ export const updateRoster = onCall(CALLABLE_OPTS, async (req) => {
       const ref = teamEntryLock(db, reg.tournamentId, id);
       return { ref, snap: await tx.get(ref) };
     }));
+    const memberUids = await uidsFor(db, tx, [registrant, ...roster]);
 
     if (!isTeamEntry(reg)) fail("failed-precondition", "INVALID_ARGUMENT", "Only team entries have a roster.");
     if (!canManageTeam(reg, t.data, me, uid)) {
@@ -723,7 +916,7 @@ export const updateRoster = onCall(CALLABLE_OPTS, async (req) => {
     const update: DocumentData = {
       rosterIds: rosterIds.length > 0 ? rosterIds : FieldValue.delete(),
       guestNames: guestNames.length > 0 ? guestNames : FieldValue.delete(),
-      memberUids: uidsOf([registrant, ...roster]),
+      memberUids,
       ...roleUpdate(roles),
     };
     if (teamName) update.teamName = teamName;

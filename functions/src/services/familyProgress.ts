@@ -16,8 +16,8 @@ import { MetricDef, SportPack } from "../config/familySports";
  * Progress is always recomputed from the logs (never incremented), so
  * edits, deletes and retries land on the same numbers. Milestones are
  * earned once per id; one whose source stops qualifying is removed
- * silently. `matches` / `wins` are carried over until match results are
- * wired in (Who's playing? slice).
+ * silently. `matches` / `wins` are counted from finished tournament
+ * matches by services/familyMatches.ts and carried over between log edits.
  */
 
 export const ACTIVITY_LOGS = "activityLogs";
@@ -282,18 +282,21 @@ export function toLog(id: string, d: DocumentData): LogDoc {
 }
 
 /**
- * Reads every log for `playerId` + `sport`, recomputes and writes
+ * Reads every log for `playerId` + `sport` (with `matchStats`, fresh
+ * match counts replace the stored ones), recomputes and writes
  * `familyProgress/{playerId}_{sport}` in one transaction. Deletes the
  * progress doc when no logs and no goal remain.
  */
 export async function recomputeProgress(
   db: Firestore, playerId: string, sport: string, ownerUid: string, pack: SportPack, timeZone: string | undefined,
+  matchStats?: { matches: number; wins: number },
 ): Promise<ProgressChange> {
   const ref = db.collection(FAMILY_PROGRESS).doc(progressId(playerId, sport));
   return await db.runTransaction(async (tx) => {
     const logsSnap = await tx.get(db.collection(ACTIVITY_LOGS).where("playerId", "==", playerId).where("sport", "==", sport));
     const prevSnap = await tx.get(ref);
-    const prev = prevSnap.exists ? prevSnap.data() as Partial<Progress> : null;
+    const stored = prevSnap.exists ? prevSnap.data() as Partial<Progress> : null;
+    const prev = matchStats ? { ...(stored ?? {}), ...matchStats } : stored;
     const logs = logsSnap.docs.map((d) => toLog(d.id, d.data()));
     const change = computeProgress(logs, pack, localToday(timeZone), prev, Timestamp.now());
     if (logs.length === 0 && !change.progress.goal && !change.progress.matches) {

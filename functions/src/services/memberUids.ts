@@ -1,6 +1,7 @@
 import { Firestore, DocumentData } from "firebase-admin/firestore";
 import { RegistrationDoc, registrationPlayerIds } from "../types";
 import { playerById } from "./identity";
+import { accountUidFor } from "./family";
 
 /**
  * `registrations.memberUids`: auth uids of the player, partner and roster.
@@ -9,11 +10,12 @@ import { playerById } from "./identity";
  * score callables use them to tell who plays in a match.
  */
 
-/** Auth uids for a registration's players (players without a uid are skipped). */
+/** Auth uids for a registration's players: own uid, or a junior's parent (others skipped). */
 export async function memberUidsFor(db: Firestore, reg: DocumentData): Promise<string[]> {
   const uids: string[] = [];
   for (const id of registrationPlayerIds(reg as RegistrationDoc)) {
-    const uid = (await playerById(db, id))?.data.firebaseUid;
+    const p = await playerById(db, id);
+    const uid = await accountUidFor(db, p?.data, p?.id);
     if (uid && !uids.includes(uid)) uids.push(uid);
   }
   return uids;

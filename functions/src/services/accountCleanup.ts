@@ -8,6 +8,7 @@ import { PLAYER_PRIVATE } from "./playerPrivate";
 import { deleteMcpDataForUser } from "../mcp/accountData";
 import { FAMILY_MEMBERS, removeKidData } from "./family";
 import { deleteProgressFor } from "./familyProgress";
+import { syncRegistrationMemberUids } from "./memberUids";
 
 /*
  * Removes what a deleted account leaves behind (deleteAccount callable and
@@ -44,6 +45,37 @@ export interface CleanupSummary {
 
 function idVariants(id: string): string[] {
   return [...new Set([id, id.toUpperCase(), id.toLowerCase()])];
+}
+
+/**
+ * My Family: a removed kid leaves tournaments that haven't started or been
+ * drawn. Their solo entries are deleted; a pair entry passes to the partner
+ * (now solo); as a partner they are taken off. memberUids are recomputed. Kids never hold team entries. Entries
+ * in drawn tournaments stay as history, like an adult's.
+ */
+export async function removeKidEntries(db: Firestore, kidId: string): Promise<number> {
+  const id = kidId.toUpperCase();
+  const open = new Map<string, boolean>();
+  let n = 0;
+  for (const doc of (await db.collection("registrations").where("playerId", "==", id).get()).docs) {
+    if (!(await tournamentOpen(db, doc.get("tournamentId"), open))) continue;
+    const partnerId = doc.get("partnerId");
+    if (typeof partnerId === "string" && partnerId) {
+      // The partner keeps the entry, now solo.
+      await doc.ref.update({ playerId: partnerId, partnerId: FieldValue.delete() });
+      await syncRegistrationMemberUids(db, doc.id);
+    } else {
+      await doc.ref.delete();
+    }
+    n++;
+  }
+  for (const doc of (await db.collection("registrations").where("partnerId", "==", id).get()).docs) {
+    if (!(await tournamentOpen(db, doc.get("tournamentId"), open))) continue;
+    await doc.ref.update({ partnerId: FieldValue.delete() });
+    await syncRegistrationMemberUids(db, doc.id);
+    n++;
+  }
+  return n;
 }
 
 async function tournamentOpen(db: Firestore, tournamentId: string, cache: Map<string, boolean>): Promise<boolean> {
@@ -134,6 +166,7 @@ export async function cleanupAccount(db: Firestore, uid: string): Promise<Cleanu
   for (const kid of (await db.collection(FAMILY_MEMBERS).where("managedByUid", "==", uid).get()).docs) {
     try {
       await leaveKidSessions(db, kid.id, uid);
+      await removeKidEntries(db, kid.id);
       await removeKidData(db, kid.id);
       summary.kidsDeleted++;
     } catch (err) {
