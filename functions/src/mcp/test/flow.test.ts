@@ -198,14 +198,16 @@ test("read-only connection only sees read tools and can't write", async () => {
   assert.deepEqual(names, ["get_app_link", "get_my_activity", "get_my_status", "search_open_play"]);
   const r = await c.callTool({ name: "join_open_play", arguments: { session_id: "x" } });
   assert.equal(r.isError, true);
+  const r2 = await c.callTool({ name: "update_preferred_sport", arguments: { sport: "tennis", confirm: true } });
+  assert.equal(r2.isError, true, "profile:write not granted");
   await c.close();
 });
 
 test("full tool flow with all scopes", async () => {
-  const t = await connect("profile:read openplay:read openplay:write tournaments:read tournaments:write courts:read feedback:write");
+  const t = await connect("profile:read profile:write openplay:read openplay:write tournaments:read tournaments:write courts:read feedback:write");
   const c = await mcp(t.access_token);
   const tools = (await c.listTools()).tools.map((x) => x.name);
-  assert.equal(tools.length, 15);
+  assert.equal(tools.length, 16);
 
   // search_open_play near Austin
   const s = data(await c.callTool({ name: "search_open_play", arguments: { latitude: 30.27, longitude: -97.74, radius_km: 10 } }));
@@ -275,6 +277,25 @@ test("full tool flow with all scopes", async () => {
   assert.equal(rate.status, "created");
   const self = await c.callTool({ name: "give_player_feedback", arguments: { player_id: ALICE, stars: 5 } });
   assert.equal(self.isError, true);
+
+  // update_preferred_sport: preview changes nothing, confirm writes only that field, ratings unchanged
+  const pv = data(await c.callTool({ name: "update_preferred_sport", arguments: { sport: "tennis" } }));
+  assert.equal(pv.status, "preview");
+  assert.equal(pv.current, "badminton");
+  assert.equal(pv.new, "tennis");
+  assert.equal((await db.collection("players").doc(ALICE).get()).get("preferredSport"), "badminton", "preview writes nothing");
+  const up = data(await c.callTool({ name: "update_preferred_sport", arguments: { sport: "tennis", confirm: true, idempotency_key: "sport-tennis-001" } }));
+  assert.equal(up.status, "updated");
+  const alice = (await db.collection("players").doc(ALICE).get()).data()!;
+  assert.equal(alice.preferredSport, "tennis");
+  assert.equal(alice.elo, 1250, "elo untouched");
+  assert.deepEqual(alice.eloRatings, { pickleball: 1320 }, "eloRatings untouched");
+  const act2 = data(await c.callTool({ name: "get_my_activity", arguments: {} }));
+  assert.equal(act2.skill.find((x: { sport: string }) => x.sport === "badminton").rating, 1250);
+  const same = data(await c.callTool({ name: "update_preferred_sport", arguments: { sport: "tennis", confirm: true } }));
+  assert.equal(same.status, "unchanged");
+  const soon = await c.callTool({ name: "update_preferred_sport", arguments: { sport: "golf", confirm: true } });
+  assert.equal(soon.isError, true, "only live sports");
   const link = data(await c.callTool({ name: "get_app_link", arguments: { destination: "tournament", id: "ABC-123" } }));
   assert.equal(link.url, "https://tournmate.example/app/tournaments/ABC-123");
 

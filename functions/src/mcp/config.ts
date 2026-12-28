@@ -84,6 +84,7 @@ export function getConfig(): McpConfig {
 
 export const SCOPES = {
   "profile:read": "See your profile, skill level, and activity",
+  "profile:write": "Update your profile preferences",
   "openplay:read": "See open-play sessions near you",
   "openplay:write": "Host and join open-play sessions",
   "tournaments:read": "See tournaments and your entries",

@@ -6,7 +6,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createHash, randomBytes } from "crypto";
-import { parseScopes, setConfigForTests, getConfig, ALL_SCOPES } from "../config";
+import { parseScopes, setConfigForTests, getConfig, ALL_SCOPES, DEFAULT_SCOPES, SCOPES } from "../config";
+import { ratingsToPin } from "../tools/player";
 import { pkceMatches, signAccessToken, verifyAccessToken, sha256 } from "../tokens";
 import { validRedirectUri } from "../store";
 import { authorizationServerMetadata, protectedResourceMetadata } from "../oauth";
@@ -37,7 +38,7 @@ test("parseScopes keeps only known scopes, deduplicated", () => {
   assert.deepEqual(parseScopes("openplay:read bogus openplay:read profile:read"), ["openplay:read", "profile:read"]);
   assert.deepEqual(parseScopes(""), []);
   assert.deepEqual(parseScopes(undefined), []);
-  assert.equal(ALL_SCOPES.length, 7);
+  assert.equal(ALL_SCOPES.length, 8);
 });
 
 test("PKCE S256", () => {
@@ -185,4 +186,26 @@ test("HTTP smoke: health, discovery, 401 challenge, stateless GET (no Firestore 
     server.closeAllConnections();
     await new Promise((r) => server.close(r));
   }
+});
+
+test("profile:write is opt-in and described on the consent page", () => {
+  assert.ok(ALL_SCOPES.includes("profile:write"));
+  assert.ok(!DEFAULT_SCOPES.includes("profile:write"));
+  assert.equal(SCOPES["profile:write"], "Update your profile preferences");
+  const cfg = testCfg();
+  assert.ok((authorizationServerMetadata(cfg).scopes_supported as string[]).includes("profile:write"));
+  assert.ok((protectedResourceMetadata(cfg).scopes_supported as string[]).includes("profile:write"));
+});
+
+test("changing preferred sport never moves a rating", () => {
+  // Usual doc (server keeps elo == eloRatings.badminton): nothing to pin.
+  assert.equal(ratingsToPin(1250, { badminton: 1250, cricket: 1177 }, "badminton", "tennis"), null);
+  assert.equal(ratingsToPin(1200, undefined, "badminton", "tennis"), null);
+  // Legacy doc: an old client stored the tennis rating in elo while tennis was preferred.
+  // Switching to badminton must not turn that tennis number into the badminton rating.
+  const pin = ratingsToPin(1400, { badminton: 1210, tennis: 1400 }, "tennis", "badminton");
+  assert.deepEqual(pin, { eloRatings: { badminton: 1210, tennis: 1400 }, elo: 1210 });
+  // Reverse: badminton preferred, tennis happens to equal elo, stale eloRatings.badminton.
+  const pin2 = ratingsToPin(1300, { badminton: 1250, tennis: 1300 }, "badminton", "tennis");
+  assert.deepEqual(pin2, { eloRatings: { badminton: 1300, tennis: 1300 }, elo: 1300 });
 });

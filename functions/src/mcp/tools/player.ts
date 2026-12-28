@@ -7,7 +7,7 @@ import { reviewerDisplayName } from "../../services/ratings";
 import { parseSportType, SportType } from "../../types";
 import { DRAFTS } from "../store";
 import { sessionSummary } from "./openPlay";
-import { tournamentSummary } from "./tournaments";
+import { liveSports, tournamentSummary } from "./tournaments";
 import {
   ToolContext, ToolError, appLink, distanceKm, idsOf, num, requireScope, runCallable, toDate, ugc, when, withIdempotency,
 } from "./common";
@@ -85,6 +85,74 @@ export async function getMyStatus(ctx: ToolContext) {
     .filter((d) => !d.get("publishedId") && (toDate(d.get("expiresAt"))?.getTime() ?? 0) > Date.now())
     .map((d) => ({ draftId: d.id, kind: d.get("kind") }));
   return out;
+}
+
+// ─── update_preferred_sport ─────────────────────────────
+
+function sameRatings(a: Record<string, number>, b: Record<string, number>): boolean {
+  const keys = new Set([...Object.keys(a), ...Object.keys(b)]);
+  for (const k of keys) if (a[k] !== b[k]) return false;
+  return true;
+}
+
+/**
+ * Ratings to write alongside a preferredSport change so no rating moves.
+ *
+ * `resolveEloRatings` reads the legacy `elo` field differently depending on
+ * preferredSport (an old client may have stored the preferred sport's rating
+ * in it). If the change would make the same doc resolve to different ratings,
+ * pin the ratings as they resolve today: write the full `eloRatings` map and
+ * `elo` = badminton — exactly what the Elo engine writes after a match.
+ * Returns null when nothing needs pinning (the usual case).
+ */
+export function ratingsToPin(
+  legacyElo: number | undefined, stored: Record<string, unknown> | undefined, from: SportType, to: SportType,
+): { eloRatings: Record<string, number>; elo: number } | null {
+  const before = resolveEloRatings(legacyElo, stored, from);
+  const after = resolveEloRatings(legacyElo, stored, to);
+  if (sameRatings(before, after)) return null;
+  return { eloRatings: before, elo: before.badminton ?? DEFAULT_ELO };
+}
+
+/**
+ * Changes the caller's own players/{id}.preferredSport — the same field the
+ * apps write directly (firestore.rules allows it in the owner's update list).
+ * Two steps: without confirm it only previews; with confirm: true it writes.
+ */
+export async function updatePreferredSport(ctx: ToolContext, a: { sport: string; confirm?: boolean; idempotency_key?: string }) {
+  requireScope(ctx, "profile:write");
+  const target = parseSportType(a.sport);
+  if (!(await liveSports(ctx.db)).includes(target)) {
+    throw new ToolError("SPORT_NOT_AVAILABLE", `${a.sport} isn't available in TournMate yet.`);
+  }
+
+  if (!a.confirm) {
+    const p = await me(ctx);
+    const current = parseSportType(p.data.preferredSport ?? "badminton");
+    if (current === target) return { status: "unchanged", preferredSport: current };
+    const ratings = resolveEloRatings(p.data.elo, p.data.eloRatings, current);
+    return {
+      status: "preview",
+      current,
+      new: target,
+      ratingFor: { sport: target, rating: Math.round(ratings[target] ?? DEFAULT_ELO) },
+      note: "Skill ratings are kept per sport; changing the preferred sport doesn't change any rating.",
+      nextStep: "Tell the user the change (current -> new) and, only after they agree, call again with { sport, confirm: true }.",
+    };
+  }
+
+  return withIdempotency(ctx, "update_preferred_sport", a.idempotency_key, async () => {
+    return ctx.db.runTransaction(async (tx) => {
+      const p = await playerForUid(ctx.db, ctx.uid, tx);
+      if (!p) throw new ToolError("NO_PROFILE", "Finish setting up your TournMate profile in the app first.");
+      const from = parseSportType(p.data.preferredSport ?? "badminton");
+      if (from === target) return { status: "unchanged", preferredSport: target };
+      const pin = ratingsToPin(p.data.elo, p.data.eloRatings, from, target);
+      // Only the caller's own doc (found by firebaseUid); only these fields.
+      tx.update(p.ref, pin ? { preferredSport: target, ...pin } : { preferredSport: target });
+      return { status: "updated", previous: from, preferredSport: target };
+    });
+  });
 }
 
 // ─── get_my_activity (skill + calories) ─────────────────

@@ -49,6 +49,7 @@ All new code is under `functions/src/mcp/`. It is deployed as one HTTPS function
 | `tournaments:read` | `search_tournaments`, `get_tournament` |
 | `tournaments:write` | `host_tournament` (draft → publish), `join_tournament` |
 | `profile:read` | `get_my_status`, `get_my_activity` (skill/Elo + calorie records) |
+| `profile:write` (opt-in, not a default scope) | `update_preferred_sport` (preview → `confirm: true`; writes only `preferredSport` on the caller's own player doc; ratings never move) |
 | `courts:read` | `find_nearby_courts` |
 | `feedback:write` | `submit_app_feedback`, `list_players_played_with`, `give_player_feedback` |
 | (any) | `get_app_link` |

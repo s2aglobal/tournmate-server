@@ -180,7 +180,7 @@ function uuidFromDraft(draftId: string): string {
   return `${h.slice(0, 8)}-${h.slice(8, 12)}-4${h.slice(13, 16)}-a${h.slice(17, 20)}-${h.slice(20, 32)}`.toUpperCase();
 }
 
-async function liveSports(db: Firestore): Promise<string[]> {
+export async function liveSports(db: Firestore): Promise<string[]> {
   const snap = await db.collection(SPORTS_CONFIG_COLLECTION).doc(SPORTS_CONFIG_DOC_ID).get();
   const live = snap.get("live");
   const gated = snap.get("liveMinAppVersion");
