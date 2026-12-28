@@ -3,7 +3,7 @@ import { DocumentData, FieldValue, Firestore, Timestamp, getFirestore } from "fi
 import { fail } from "./errors";
 import { CALLABLE_OPTS, Data, dataOf, formatWhen, requirePlayer, requireString, requireUid } from "./shared";
 import { attendeeUidsWithPromoted, joinPeopleInTx, joinResponse, notifyHostOfJoins, notifyPromotedPlayers, promoteWaitlisted, sessionData } from "./openPlay";
-import { familyKidIds, kidParent, resolveJoinPeople } from "../services/familySessions";
+import { audienceOf, familyKidIds, kidParent, resolveJoinPeople } from "../services/familySessions";
 import { accountUidFor, isJunior } from "../services/family";
 import { PRIVATE_SESSIONS, sessionCapacity, sessionWindow } from "../services/openPlay";
 import { PlayerRef, playerById, playerForUid, sameId } from "../services/identity";
@@ -115,6 +115,10 @@ async function previewOf(db: Firestore, sessionId: string, s: DocumentData, memb
     waitlistCount: stringIds(s.waitlistIds).length,
     status: (s.status ?? "active") === "active" && start.getTime() <= Date.now() ? "started" : (s.status ?? "active"),
     memberState,
+    // My Family: who it's for, so the invite view can offer "Who's playing?".
+    audience: audienceOf(s),
+    ageMin: typeof s.ageMin === "number" ? s.ageMin : null,
+    ageMax: typeof s.ageMax === "number" ? s.ageMax : null,
   };
 }
 

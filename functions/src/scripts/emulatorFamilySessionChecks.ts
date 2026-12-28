@@ -234,6 +234,8 @@ async function main(): Promise<void> {
     { ...base, title: "Squad practice", date: dayAt(6), audience: "kids", ageMin: 8, ageMax: 12, visibility: "private" });
   const privId: string = pr?.sessionId ?? "";
   check("private kids session gets a code and no attendees", !!pr?.inviteCode && ids((await get(db, "privateSessions", privId))?.attendeeIds).length === 0);
+  const pv = await ok("invite preview", priv.previewInvite, U(1), { code: pr?.inviteCode });
+  check("preview shows the audience and ages", pv?.audience === "kids" && pv?.ageMin === 8 && pv?.ageMax === 12, JSON.stringify([pv?.audience, pv?.ageMin]));
   await bad("invite join as an adult", priv.joinByInvite, U(1), { code: pr?.inviteCode }, "KIDS_SESSION");
   const ij = await ok("invite join for Maya", priv.joinByInvite, U(1), { code: pr?.inviteCode, forPlayerIds: [mayaId] });
   let p = await get(db, "privateSessions", privId);
