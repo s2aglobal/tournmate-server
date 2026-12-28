@@ -2,7 +2,7 @@ import { Firestore, FieldValue, Timestamp, DocumentData } from "firebase-admin/f
 import { logger } from "firebase-functions/v2";
 import { playerForUid } from "./identity";
 import { SESSION_COLLECTIONS, sessionWindow } from "./openPlay";
-import { cancelSessionFor, leaveSessionFor } from "../callables/openPlay";
+import { cancelSessionFor, leaveKidSessions, leaveSessionFor } from "../callables/openPlay";
 import { deletePhotoFiles } from "./profilePhotos";
 import { PLAYER_PRIVATE } from "./playerPrivate";
 import { deleteMcpDataForUser } from "../mcp/accountData";
@@ -133,6 +133,7 @@ export async function cleanupAccount(db: Firestore, uid: string): Promise<Cleanu
   // My Family: kid profiles this account manages go with it.
   for (const kid of (await db.collection(FAMILY_MEMBERS).where("managedByUid", "==", uid).get()).docs) {
     try {
+      await leaveKidSessions(db, kid.id, uid);
       await removeKidData(db, kid.id);
       summary.kidsDeleted++;
     } catch (err) {

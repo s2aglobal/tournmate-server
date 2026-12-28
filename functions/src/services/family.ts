@@ -90,11 +90,13 @@ export function ageOn(birth: Date, on = new Date()): number {
 }
 
 /** The caller must have a DOB showing 18+ (ADULT_REQUIRED otherwise). */
-export async function requireAdult(db: Firestore, me: PlayerRef, tx?: Transaction): Promise<void> {
+export async function requireAdult(
+  db: Firestore, me: PlayerRef, tx?: Transaction,
+  message = "Family profiles are for parents and guardians aged 18 or over. Add your date of birth in your profile.",
+): Promise<void> {
   const dob = await dobFor(db, me, tx);
   if (!dob || ageOn(dob.toDate()) < ADULT_AGE) {
-    fail("failed-precondition", "ADULT_REQUIRED",
-      "Family profiles are for parents and guardians aged 18 or over. Add your date of birth in your profile.");
+    fail("failed-precondition", "ADULT_REQUIRED", message);
   }
 }
 

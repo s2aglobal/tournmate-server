@@ -1,3 +1,4 @@
+import { leaveKidSessions } from "./openPlay";
 import { onCall } from "firebase-functions/v2/https";
 import { DocumentData, FieldValue, Timestamp, getFirestore } from "firebase-admin/firestore";
 import { fail } from "./errors";
@@ -183,6 +184,7 @@ export const removeKid = onCall(CALLABLE_OPTS, async (req) => {
   const db = getFirestore();
   // No flag check: a parent can always remove a kid, even if the feature is switched off.
   const kid = await requireOwnKid(db, uid, requireString(d, "playerId", 64));
+  await leaveKidSessions(db, kid.id, uid);
   await removeKidData(db, kid.id);
   return { removed: true };
 });
