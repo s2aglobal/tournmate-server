@@ -5,6 +5,7 @@ import { SESSION_COLLECTIONS, sessionWindow } from "./openPlay";
 import { cancelSessionFor, leaveSessionFor } from "../callables/openPlay";
 import { deletePhotoFiles } from "./profilePhotos";
 import { PLAYER_PRIVATE } from "./playerPrivate";
+import { deleteMcpDataForUser } from "../mcp/accountData";
 
 /*
  * Removes what a deleted account leaves behind (deleteAccount callable and
@@ -18,6 +19,8 @@ import { PLAYER_PRIVATE } from "./playerPrivate";
  *  - profile photo files (`profilePhotos/{uid}/`)
  *  - the player doc and its owner-only playerPrivate doc (contact data, DOB,
  *    device token)
+ *  - Muse / MCP connections and data: grants (refresh tokens), auth codes,
+ *    audit log, idempotency results, drafts (mcp/accountData.ts)
  * Past sessions, drawn tournaments, matches and ratings stay as history.
  */
 
@@ -30,6 +33,7 @@ export interface CleanupSummary {
   notificationsDeleted: number;
   photosDeleted: number;
   privateDeleted: number;
+  mcpDeleted: number;
 }
 
 function idVariants(id: string): string[] {
@@ -60,7 +64,7 @@ export async function cleanupAccount(db: Firestore, uid: string): Promise<Cleanu
   const summary: CleanupSummary = {
     playerDeleted: false, sessionsLeft: 0, sessionsCancelled: 0,
     registrationsDeleted: 0, partnerCleared: 0, notificationsDeleted: 0, photosDeleted: 0,
-    privateDeleted: 0,
+    privateDeleted: 0, mcpDeleted: 0,
   };
   const me = await playerForUid(db, uid);
 
@@ -152,6 +156,12 @@ export async function cleanupAccount(db: Firestore, uid: string): Promise<Cleanu
       await ref.delete();
       summary.privateDeleted++;
     }
+  }
+  // Muse / MCP: deleting the grants ends every connection at once (next call or refresh fails).
+  try {
+    summary.mcpDeleted = await deleteMcpDataForUser(db, uid);
+  } catch (err) {
+    logger.error(`cleanupAccount ${uid}: mcp data`, err);
   }
   logger.info(`cleanupAccount ${uid}`, summary);
   return summary;

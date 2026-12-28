@@ -48,3 +48,7 @@ export { hourlyCleanup, dailyReminders, spamCleanup } from "./triggers/scheduled
 export { autoDrawJob } from "./triggers/autoDrawJob";
 export { autoCloseSessions } from "./triggers/autoCloseSessions";
 export { photoUploadSweep } from "./triggers/photoUploadSweep";
+
+// ─── Muse / MCP server (public remote MCP + OAuth) ──────
+export { tournmateMcp } from "./mcp";
+
