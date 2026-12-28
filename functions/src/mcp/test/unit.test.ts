@@ -16,6 +16,12 @@ import { MCP_CALLABLES } from "../callables";
 import { authorizationServerMetadata, protectedResourceMetadata } from "../oauth";
 import { ugc, decodeCursor, encodeCursor, distanceKm, when } from "../tools/common";
 import { loginPage, esc } from "../loginPage";
+import { EDIT_LOCKED_FIELDS, editChanges, editPayload, notifyCounts, zoneForEdit } from "../tools/openPlay";
+import { TOOLS } from "../mcpServer";
+import { TOURNAMENT_EDITABLE, TOURNAMENT_SERVER_FIELDS, tournamentEditChanges, tournamentEditValues } from "../tools/tournaments";
+import { Timestamp } from "firebase-admin/firestore";
+import { readFileSync } from "fs";
+import { join } from "path";
 
 const testCfg = () => {
   setConfigForTests({
@@ -266,5 +272,116 @@ test("access token must match its grant's user, client and scopes", () => {
 
 test("MCP may only run the allowlisted callables", () => {
   assert.deepEqual(Object.keys(MCP_CALLABLES).sort(),
-    ["createSession", "joinSession", "leaveSession", "ratePlayer", "register", "submitFeedback"]);
+    ["cancelSession", "createSession", "finishSession", "joinSession", "leaveSession", "ratePlayer", "register", "submitFeedback", "updateSession"]);
+});
+
+// ─── edit / cancel / finish open play ───────────────────
+
+test("21 tools; edit/cancel/finish need openplay:write and are write tools", () => {
+  assert.equal(TOOLS.length, 21);
+  for (const name of ["edit_open_play", "cancel_open_play", "finish_open_play"]) {
+    const t = TOOLS.find((x) => x.name === name);
+    assert.ok(t, name);
+    assert.equal(t!.scope, "openplay:write");
+    assert.equal(t!.write, true);
+    assert.ok("confirm" in t!.input && "session_id" in t!.input && "idempotency_key" in t!.input, `${name} input`);
+    assert.ok(!("uid" in t!.input) && !("user_id" in t!.input) && !("host_id" in t!.input), `${name} never takes a user id`);
+  }
+  assert.equal(TOOLS.find((x) => x.name === "cancel_open_play")!.destructive, true);
+});
+
+test("cancel notifies joined + waitlisted players, minus the host, de-duplicated", () => {
+  const s = { attendeeIds: ["HOST-1", "p2", "P3"], waitlistIds: ["p4", "p2", "host-1"] };
+  assert.deepEqual(notifyCounts(s, "host-1"), { attendees: 2, waitlisted: 1, total: 3 });
+  assert.deepEqual(notifyCounts({ attendeeIds: ["HOST-1"] }, "HOST-1"), { attendees: 0, waitlisted: 0, total: 0 });
+  assert.deepEqual(notifyCounts({}, null), { attendees: 0, waitlisted: 0, total: 0 });
+});
+
+test("edited start always gets a real time zone, never UTC", () => {
+  const dec = new Date("2027-01-12T23:00:00.000Z");
+  assert.equal(zoneForEdit(undefined, "2027-01-12T17:00:00-06:00", dec, "UTC"), "America/Chicago");
+  assert.equal(zoneForEdit(undefined, "2027-01-12T17:00:00-06:00", dec, undefined), "America/Chicago");
+  assert.equal(zoneForEdit(undefined, "2027-01-12T18:00:00-05:00", dec, "America/Chicago"), "America/New_York");
+  assert.equal(zoneForEdit("Asia/Kolkata", "2027-01-12T17:00:00-06:00", dec, "America/Chicago"), "Asia/Kolkata");
+  // Keeps the session's own non-US zone when the offset matches it.
+  const ist = new Date("2027-01-12T11:30:00.000Z");
+  assert.equal(zoneForEdit(undefined, "2027-01-12T17:00:00+05:30", ist, "Asia/Kolkata"), "Asia/Kolkata");
+  assert.equal(zoneForEdit(undefined, "2027-01-12T23:00:00Z", dec, "UTC"), "America/Chicago");
+});
+
+test("editPayload maps tool fields to the updateSession shape and rejects bad input", () => {
+  const future = new Date(Date.now() + 3 * 86_400_000);
+  const iso = future.toISOString().replace("Z", "-06:00");
+  const p = editPayload({ session_id: "S1", title: "New", notes: null, start: iso, courts: 2, cost_per_person: null }, { timeZone: "UTC" });
+  assert.equal(p.title, "New");
+  assert.equal(p.notes, null);
+  assert.equal(p.courts, 2);
+  assert.equal(p.costPerPerson, null);
+  assert.equal(typeof p.date, "string");
+  assert.notEqual(p.timeZone, "UTC");
+  assert.ok(!("sessionId" in p) && !("hostId" in p));
+  assert.deepEqual(editPayload({ session_id: "S1", time_zone: "America/Chicago" }, {}), { timeZone: "America/Chicago" });
+  assert.throws(() => editPayload({ session_id: "S1", time_zone: "Bogus/Zone" }, {}), /IANA/);
+  assert.throws(() => editPayload({ session_id: "S1", start: "2020-01-01T10:00:00-06:00" }, {}), /future/);
+});
+
+test("editChanges shows current -> new and drops no-op changes", () => {
+  const s = { title: "Open Play", notes: "bring water", durationMinutes: 90, timeZone: "UTC", gameTypeRaw: "doubles" };
+  const c = editChanges(s, { title: "Open Play ", notes: "bring water", durationMinutes: 120, timeZone: "America/Chicago", courts: 1, gameType: "doubles" });
+  assert.deepEqual(c, [
+    { field: "durationMinutes", current: 90, new: 120 },
+    { field: "timeZone", current: "UTC", new: "America/Chicago" },
+  ]);
+  assert.deepEqual(editChanges({ costPerPerson: undefined }, { costPerPerson: null }), []);
+});
+
+test("edit locked fields match the backend's LOCKED_FIELDS", () => {
+  // Source of truth is callables/openPlay.ts; read it so the two lists can't drift.
+  const src = readFileSync(join(__dirname, "../../../src/callables/openPlay.ts"), "utf8");
+  const m = /const LOCKED_FIELDS = new Set\(\[([\s\S]*?)\]\)/.exec(src);
+  assert.ok(m, "LOCKED_FIELDS found");
+  const backend = [...m![1].matchAll(/"([A-Za-z]+)"/g)].map((x) => x[1]).sort();
+  assert.deepEqual([...EDIT_LOCKED_FIELDS].sort(), backend);
+});
+
+// ─── edit / cancel tournament ───────────────────────────
+
+test("edit/cancel tournament: tournaments:write, organizer only, never a user id", () => {
+  for (const name of ["edit_tournament", "cancel_tournament"]) {
+    const t = TOOLS.find((x) => x.name === name)!;
+    assert.ok(t, name);
+    assert.equal(t.scope, "tournaments:write");
+    assert.equal(t.write, true);
+    assert.ok("confirm" in t.input && "tournament_id" in t.input && "idempotency_key" in t.input);
+    assert.ok(!("uid" in t.input) && !("created_by" in t.input) && !("status" in t.input));
+  }
+  assert.equal(TOOLS.find((x) => x.name === "cancel_tournament")!.destructive, true);
+});
+
+test("edit_tournament never writes a server-only field (matches firestore.rules)", () => {
+  const rules = readFileSync(join(__dirname, "../../../../firestore.rules"), "utf8");
+  const m = /function tournamentServerFields\(\) \{\s*return \[([\s\S]*?)\];/.exec(rules);
+  assert.ok(m, "tournamentServerFields found");
+  const fromRules = [...m![1].matchAll(/'([A-Za-z]+)'/g)].map((x) => x[1]).sort();
+  assert.deepEqual([...TOURNAMENT_SERVER_FIELDS].sort(), fromRules);
+  for (const f of TOURNAMENT_EDITABLE) assert.ok(!fromRules.includes(f), f);
+  assert.ok(!(TOURNAMENT_EDITABLE as readonly string[]).includes("createdBy"));
+  assert.ok(!(TOURNAMENT_EDITABLE as readonly string[]).includes("statusRaw"));
+});
+
+test("tournament edit values: real zone, deadline before start, validation", () => {
+  const now = Date.parse("2027-01-01T12:00:00Z");
+  const t = { title: "Winter Cup", date: Timestamp.fromDate(new Date("2027-01-20T15:00:00Z")),
+    registrationDeadline: Timestamp.fromDate(new Date("2027-01-18T15:00:00Z")), timeZone: "UTC" };
+  const u = tournamentEditValues({ tournament_id: "T1", start: "2027-01-27T09:00:00-06:00" }, t, now);
+  assert.equal((u.date as Timestamp).toDate().toISOString(), "2027-01-27T15:00:00.000Z");
+  assert.equal(u.timeZone, "America/Chicago");
+  assert.throws(() => tournamentEditValues({ tournament_id: "T1", start: "2027-01-17T09:00:00-06:00" }, t, now), /deadline/);
+  assert.throws(() => tournamentEditValues({ tournament_id: "T1", start: "2027-01-01T06:30:00-06:00" }, t, now), /1 hour/);
+  assert.throws(() => tournamentEditValues({ tournament_id: "T1", title: "ab" }, t, now), /3-100/);
+  assert.throws(() => tournamentEditValues({ tournament_id: "T1", time_zone: "Bogus/Zone" }, t, now), /IANA/);
+  const ok = tournamentEditValues({ tournament_id: "T1", start: "2027-01-17T09:00:00-06:00", registration_deadline: "2027-01-15T09:00:00-06:00" }, t, now);
+  assert.ok(ok.registrationDeadline instanceof Timestamp);
+  const changes = tournamentEditChanges(t, { title: "Winter Cup", ...u });
+  assert.deepEqual(changes.map((c) => c.field), ["date", "timeZone"]);
 });

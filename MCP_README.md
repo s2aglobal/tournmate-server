@@ -23,7 +23,7 @@ All new code is under `functions/src/mcp/`. It is deployed as one HTTPS function
 | `mcp/store.ts` | Server-only collections: `mcpClients`, `mcpAuthCodes`, `mcpGrants`, `mcpDrafts`, `mcpIdempotency`, `mcpAuditLog` |
 | `mcp/rateLimit.ts` | Firestore fixed-window limits (`mcpRateLimits`) |
 | `mcp/mcpServer.ts` | Tool registry (official `@modelcontextprotocol/sdk`), per-scope tool exposure, audit logging |
-| `mcp/tools/*.ts` | Tool logic. Reuses the existing callables (`createSession`, `joinSession`, `leaveSession`, `register`, `submitFeedback`, `ratePlayer`) via `.run()`, so validation, limits and transactions are exactly the apps' |
+| `mcp/tools/*.ts` | Tool logic. Reuses the existing callables (`createSession`, `updateSession`, `cancelSession`, `finishSession`, `joinSession`, `leaveSession`, `register`, `submitFeedback`, `ratePlayer`) via `.run()`, so validation, limits and transactions are exactly the apps' |
 | `mcp/test/unit.test.ts` | Unit tests (no emulator) |
 | `mcp/test/flow.test.ts` | End-to-end OAuth + every tool against the Firestore emulator |
 
@@ -45,14 +45,22 @@ All new code is under `functions/src/mcp/`. It is deployed as one HTTPS function
 | Scope | Tools |
 |---|---|
 | `openplay:read` | `search_open_play` |
-| `openplay:write` | `host_open_play` (draft → publish), `join_open_play`, `leave_open_play` |
+| `openplay:write` | `host_open_play` (draft → publish), `edit_open_play`, `cancel_open_play`, `finish_open_play` (host only; preview → `confirm: true`), `join_open_play`, `leave_open_play` |
 | `tournaments:read` | `search_tournaments`, `get_tournament` |
-| `tournaments:write` | `host_tournament` (draft → publish), `join_tournament` |
+| `tournaments:write` | `host_tournament` (draft → publish), `edit_tournament`, `cancel_tournament` (organizer only; preview → `confirm: true`), `join_tournament` |
 | `profile:read` | `get_my_status`, `get_my_activity` (skill/Elo + calorie records) |
 | `profile:write` (opt-in, not a default scope) | `update_preferred_sport` (preview → `confirm: true`; writes only `preferredSport` on the caller's own player doc; ratings never move) |
 | `courts:read` | `find_nearby_courts` |
 | `feedback:write` | `submit_app_feedback`, `list_players_played_with`, `give_player_feedback` |
 | (any) | `get_app_link` |
+
+21 tools in total. Host/organizer management tools are preview first: without `confirm: true` they return the session or tournament, what would change (current → new) and who would be notified, and write nothing.
+
+* `edit_open_play` runs `updateSession` (same validation; once anyone besides the host has joined, start, length, game type, sport, cost and venue are locked). A new start is always saved with an IANA `timeZone` (explicit `time_zone`, else the session's own zone if the offset matches, else inferred from the offset), never UTC. `time_zone` alone fixes an older session saved as UTC.
+* `cancel_open_play` runs `cancelSession`: joined and waitlisted players (not the host) get a "Session Cancelled" notification; a private session's invite code/link is revoked. Frees one of the host's 3 upcoming-session slots.
+* `finish_open_play` runs `finishSession` (`status: "completed"`, like the app's Finish button). The preview says when the session hasn't started yet.
+* `edit_tournament`: there is no tournament update callable (the apps write the doc under `firestore.rules`), so it writes only organizer-editable fields (title, start + timeZone, registration deadline, duration, location fields, prize info), never `tournamentServerFields()`, `createdBy` or `statusRaw`. Start, deadline and duration lock once `drawMade`. Moving the date does not notify registered players; the preview warns with the count.
+* `cancel_tournament` sets `statusRaw: "cancelled"`, which `triggers/onTournamentCancelled.ts` turns into a "Tournament Cancelled" notification to every registered player.
 
 Hosting is always two steps: the first call stores a draft in `mcpDrafts` and returns a preview; nothing is published until a second call with `{ draft_id, publish: true }`. Write tools accept an `idempotency_key`. Every call is written to `mcpAuditLog`. Tools never return another player's email, phone, location or date of birth (only id + "First L." name).
 

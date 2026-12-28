@@ -97,6 +97,40 @@ export function when(d: Date | null, timeZone?: unknown): { utc: string | null; 
   return { utc: d.toISOString(), local, timeZone: tz };
 }
 
+/** True when `tz` is an IANA zone this runtime understands. */
+export function isValidTimeZone(tz: unknown): tz is string {
+  if (typeof tz !== "string" || !tz || tz.length > 64) return false;
+  try { new Intl.DateTimeFormat("en-US", { timeZone: tz }); return true; } catch { return false; }
+}
+
+const US_ZONES = ["America/Chicago", "America/New_York", "America/Denver", "America/Phoenix", "America/Los_Angeles", "America/Anchorage", "Pacific/Honolulu"];
+
+export function offsetMinutesAt(d: Date, tz: string): number {
+  const parts = new Intl.DateTimeFormat("en-US", { timeZone: tz, timeZoneName: "longOffset" }).formatToParts(d);
+  const name = parts.find((p) => p.type === "timeZoneName")?.value ?? "GMT";
+  const m = /GMT([+-])(\d{2}):?(\d{2})?/.exec(name);
+  if (!m) return 0;
+  return (m[1] === "-" ? -1 : 1) * (Number(m[2]) * 60 + Number(m[3] ?? 0));
+}
+
+/**
+ * The session's IANA time zone. Apps always store one, and the app falls back to UTC/24-hour display
+ * without it, so never leave it empty: use the caller's zone if valid, otherwise match the UTC offset
+ * written in the ISO start (e.g. -06:00 in December -> America/Chicago) against US zones, then the default.
+ */
+export function resolveTimeZone(explicit: unknown, startIso: unknown, start: Date | null, fallback = "America/Chicago"): string {
+  if (isValidTimeZone(explicit)) return explicit;
+  if (typeof startIso === "string" && start) {
+    const m = /([+-])(\d{2}):?(\d{2})$/.exec(startIso.trim());
+    if (m) {
+      const off = (m[1] === "-" ? -1 : 1) * (Number(m[2]) * 60 + Number(m[3]));
+      const hit = US_ZONES.find((z) => offsetMinutesAt(start, z) === off);
+      if (hit) return hit;
+    }
+  }
+  return fallback;
+}
+
 /** Great-circle distance in km. */
 export function distanceKm(aLat: number, aLng: number, bLat: number, bLng: number): number {
   const r = 6371;

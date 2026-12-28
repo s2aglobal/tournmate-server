@@ -208,7 +208,7 @@ test("full tool flow with all scopes", async () => {
   const t = await connect("profile:read profile:write openplay:read openplay:write tournaments:read tournaments:write courts:read feedback:write");
   const c = await mcp(t.access_token);
   const tools = (await c.listTools()).tools.map((x) => x.name);
-  assert.equal(tools.length, 16);
+  assert.equal(tools.length, 21);
 
   // search_open_play near Austin
   const s = data(await c.callTool({ name: "search_open_play", arguments: { latitude: 30.27, longitude: -97.74, radius_km: 10 } }));
@@ -243,6 +243,47 @@ test("full tool flow with all scopes", async () => {
   assert.equal(p2.status, "published");
   assert.equal((await db.collection("playSessions").where("hostId", "==", UID).get()).size, 1, "publish is idempotent");
 
+  await Promise.all((await db.collection("mcpRateLimits").get()).docs.map((x) => x.ref.delete())); // test budget only
+  // edit_open_play: preview shows current -> new and writes nothing; confirm writes with a real zone
+  const hosted = p.session.id;
+  const newStart = new Date(Date.now() + 6 * 24 * H).toISOString().replace("Z", "-06:00");
+  const ep = data(await c.callTool({ name: "edit_open_play", arguments: { session_id: hosted, title: "Pflugerville Doubles", start: newStart } }));
+  assert.equal(ep.status, "preview", JSON.stringify(ep));
+  assert.ok(ep.changes.some((x: { field: string }) => x.field === "title"));
+  assert.ok(ep.changes.some((x: { field: string }) => x.field === "start"));
+  assert.notEqual((await db.collection("playSessions").doc(hosted).get()).get("title"), "Pflugerville Doubles", "preview writes nothing");
+  const ec = data(await c.callTool({ name: "edit_open_play", arguments: { session_id: hosted, title: "Pflugerville Doubles", start: newStart, confirm: true } }));
+  assert.equal(ec.status, "updated", JSON.stringify(ec));
+  const edited = (await db.collection("playSessions").doc(hosted).get()).data()!;
+  assert.equal(edited.title, "Pflugerville Doubles");
+  assert.notEqual(edited.timeZone, "UTC");
+  assert.ok(edited.timeZone);
+  // Not the host: can't edit/cancel/finish someone else's session.
+  const notMine = await c.callTool({ name: "cancel_open_play", arguments: { session_id: sid } });
+  assert.equal(notMine.isError, true);
+  assert.match(JSON.stringify(notMine), /NOT_HOST/);
+
+  // finish_open_play: preview, then confirm
+  const fp = data(await c.callTool({ name: "finish_open_play", arguments: { session_id: hosted } }));
+  assert.equal(fp.status, "preview");
+  assert.equal(fp.started, false);
+  assert.equal((await db.collection("playSessions").doc(hosted).get()).get("status") ?? "active", "active", "preview writes nothing");
+
+  // cancel_open_play: preview counts who is notified, then confirm cancels
+  const cp = data(await c.callTool({ name: "cancel_open_play", arguments: { session_id: hosted } }));
+  assert.equal(cp.status, "preview");
+  assert.equal(cp.willNotify.total, 0);
+  assert.equal((await db.collection("playSessions").doc(hosted).get()).get("status") ?? "active", "active", "preview writes nothing");
+  const cc = data(await c.callTool({ name: "cancel_open_play", arguments: { session_id: hosted, confirm: true, idempotency_key: "cancel-001-abc" } }));
+  assert.equal(cc.status, "cancelled", JSON.stringify(cc));
+  assert.equal((await db.collection("playSessions").doc(hosted).get()).get("status"), "cancelled");
+  const cc2 = data(await c.callTool({ name: "cancel_open_play", arguments: { session_id: hosted, confirm: true, idempotency_key: "cancel-001-abc" } }));
+  assert.equal(cc2.status, "cancelled");
+  assert.equal(cc2.replayed, true);
+  const fAfter = await c.callTool({ name: "finish_open_play", arguments: { session_id: hosted } });
+  assert.equal(fAfter.isError, true);
+  assert.match(JSON.stringify(fAfter), /SESSION_CLOSED/);
+
   // tournaments
   const ts = data(await c.callTool({ name: "search_tournaments", arguments: { sport: "badminton", open_for_registration: true } }));
   assert.equal(ts.tournaments.length, 1);
@@ -260,6 +301,30 @@ test("full tool flow with all scopes", async () => {
   assert.equal(tdoc.get("registrationCount"), undefined, "no server-only fields");
   const bad = await c.callTool({ name: "host_tournament", arguments: { title: "x", start: "2020-01-01T00:00:00Z", location: "a", format: "openDoubles", match_format: "roundRobin" } });
   assert.equal(bad.isError, true);
+
+  // edit_tournament / cancel_tournament (organizer only, preview first)
+  await Promise.all((await db.collection("mcpRateLimits").get()).docs.map((x) => x.ref.delete())); // test budget only
+  const tid = pt.tournament.id;
+  const newT = new Date(Date.now() + 27 * 24 * H).toISOString().replace("Z", "-06:00");
+  const et = data(await c.callTool({ name: "edit_tournament", arguments: { tournament_id: tid, start: newT } }));
+  assert.equal(et.status, "preview", JSON.stringify(et));
+  assert.notEqual((await db.collection("tournaments").doc(tid).get()).get("date").toDate().getTime(), new Date(newT).getTime(), "preview writes nothing");
+  const etc = data(await c.callTool({ name: "edit_tournament", arguments: { tournament_id: tid, start: newT, confirm: true } }));
+  assert.equal(etc.status, "updated", JSON.stringify(etc));
+  const tAfter = (await db.collection("tournaments").doc(tid).get()).data()!;
+  assert.equal(tAfter.date.toDate().getTime(), new Date(newT).getTime());
+  assert.ok(tAfter.timeZone && tAfter.timeZone !== "UTC");
+  assert.equal(tAfter.registrationCount, undefined, "no server-only fields");
+  const otherT = await c.callTool({ name: "cancel_tournament", arguments: { tournament_id: ts.tournaments[0].id } });
+  assert.equal(otherT.isError, true);
+  assert.match(JSON.stringify(otherT), /NOT_ORGANIZER/);
+  const ctp = data(await c.callTool({ name: "cancel_tournament", arguments: { tournament_id: tid } }));
+  assert.equal(ctp.status, "preview");
+  assert.equal((await db.collection("tournaments").doc(tid).get()).get("statusRaw"), "scheduled", "preview writes nothing");
+  const ctc = data(await c.callTool({ name: "cancel_tournament", arguments: { tournament_id: tid, confirm: true } }));
+  assert.equal(ctc.status, "cancelled");
+  assert.equal((await db.collection("tournaments").doc(tid).get()).get("statusRaw"), "cancelled");
+  await Promise.all((await db.collection("mcpRateLimits").get()).docs.map((x) => x.ref.delete())); // test budget only
 
   // activity, courts, feedback, links
   const act = data(await c.callTool({ name: "get_my_activity", arguments: {} }));
@@ -356,6 +421,11 @@ test("private hosting, parallel idempotent retries, account deletion", async () 
   assert.ok(!found.sessions.some((x: { id: string }) => x.id === p.session.id), "private sessions never in search");
   const st = data(await c.callTool({ name: "get_my_status", arguments: {} }));
   assert.ok(st.openPlay.hosting.some((x: { id: string }) => x.id === p.session.id), "host sees own private session");
+
+  // Host can finish (and cancel) a private session through MCP.
+  const pf = data(await c.callTool({ name: "finish_open_play", arguments: { session_id: p.session.id, confirm: true } }));
+  assert.equal(pf.status, "finished", JSON.stringify(pf));
+  assert.equal((await db.collection("privateSessions").doc(p.session.id).get()).get("status"), "completed");
 
   // Two parallel retries with the same key: only one join happens.
   const sid = "5E550000-0000-4000-8000-000000000001";

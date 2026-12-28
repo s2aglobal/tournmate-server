@@ -1,12 +1,13 @@
-import { DocumentData, Firestore, Timestamp } from "firebase-admin/firestore";
+import { DocumentData, FieldValue, Firestore, Timestamp } from "firebase-admin/firestore";
 import { createHash, randomUUID } from "crypto";
 import { validateCreateTournament, ValidationError } from "../../validators";
-import { CreateTournamentBody, MatchFormat, TournamentFormat, isSinglesFormat, parseSportType } from "../../types";
+import { CreateTournamentBody, MatchFormat, RegistrationDoc, TournamentFormat, isSinglesFormat, parseSportType, registrationPlayerIds } from "../../types";
 import { DEFAULT_SPORTS_CONFIG, SPORTS_CONFIG_COLLECTION, SPORTS_CONFIG_DOC_ID } from "../../config/sportsCatalog";
 import { DRAFTS } from "../collections";
 import {
   ToolContext, ToolError, appLink, decodeCursor, distanceKm, encodeCursor, num, requireScope, runCallable, toDate, ugc, when,
   withIdempotency, dropUndefined,
+  resolveTimeZone, isValidTimeZone,
 } from "./common";
 
 /** registrationCount is server-kept; participantsCount is the older app-written count. */
@@ -228,7 +229,7 @@ export async function hostTournament(ctx: ToolContext, a: HostTournamentInput) {
     }
     const draftId = randomUUID();
     await ctx.db.collection(DRAFTS).doc(draftId).set({
-      uid: ctx.uid, kind: "tournament", body: dropUndefined(body), prizeInfo: a.prize_info ?? null, timeZone: a.time_zone ?? null,
+      uid: ctx.uid, kind: "tournament", body: dropUndefined(body), prizeInfo: a.prize_info ?? null, timeZone: resolveTimeZone(a.time_zone, a.start, toDate(a.start ?? null)),
       createdAt: Timestamp.now(), expiresAt: Timestamp.fromMillis(Date.now() + DRAFT_TTL_MS),
     });
     return {
@@ -236,8 +237,8 @@ export async function hostTournament(ctx: ToolContext, a: HostTournamentInput) {
       draftId,
       preview: {
         title: body.title, sport: body.sportType, format: body.format, matchFormat: body.matchFormat,
-        start: when(toDate(body.date), a.time_zone), location: body.location, locationAddress: body.locationAddress,
-        registrationDeadline: body.registrationDeadline ? when(toDate(body.registrationDeadline), a.time_zone) : null,
+        start: when(toDate(body.date), resolveTimeZone(a.time_zone, a.start, toDate(a.start ?? null))), location: body.location, locationAddress: body.locationAddress,
+        registrationDeadline: body.registrationDeadline ? when(toDate(body.registrationDeadline), resolveTimeZone(a.time_zone, a.start, toDate(a.start ?? null))) : null,
         randomPairing: body.randomPairing, ageGroup: body.ageGroup ?? "open", entryFee: 0,
       },
       notes: [
@@ -329,5 +330,240 @@ export async function joinTournament(ctx: ToolContext, a: { tournament_id: strin
     if (a.partner_player_id) data.partnerId = a.partner_player_id;
     const r = await runCallable<{ registrationId: string }>("register", ctx.uid, data);
     return { status: "registered", registrationId: r.registrationId, tournament: tournamentSummary(ctx, t.id, t.data()!) };
+  });
+}
+
+// ─── Organizer: edit / cancel ───────────────────────────
+//
+// There is no tournament update/cancel callable: the apps write the tournament
+// doc directly under firestore.rules (organizer = createdBy; server-only fields
+// registrationCount, autoDraw, deadlineReminderFor, drawMade, awards*,
+// finished/finishedAt never change). These tools write only fields the rules
+// let the organizer change, with the Admin SDK, after checking createdBy.
+// Cancel sets statusRaw "cancelled", which is exactly what
+// triggers/onTournamentCancelled.ts watches to notify registered players.
+
+const MIN_LEAD_MS = 60 * 60 * 1000; // validateCreateTournament: at least 1 hour ahead
+
+/** Fields edit_tournament may write; none are server-only in firestore.rules. Date fields lock after the draw. */
+export const TOURNAMENT_EDITABLE = ["title", "date", "timeZone", "registrationDeadline", "durationMinutes",
+  "location", "locationAddress", "locationLatitude", "locationLongitude", "postalCode", "prizeInfo"] as const;
+export const TOURNAMENT_LOCKED_AFTER_DRAW = new Set(["date", "registrationDeadline", "durationMinutes"]);
+/** Mirrors firestore.rules tournamentServerFields(): never written by MCP. */
+export const TOURNAMENT_SERVER_FIELDS = ["registrationCount", "autoDraw", "deadlineReminderFor", "drawMade", "awards",
+  "awardPlayerIds", "awardsNotified", "finished", "finishedAt"];
+
+async function loadOrganizedTournament(ctx: ToolContext, tournamentId: string) {
+  const snap = await getAnyCase(ctx.db, "tournaments", tournamentId);
+  if (!snap) throw new ToolError("NOT_FOUND", "That tournament doesn't exist.");
+  const t = snap.data()!;
+  if (t.createdBy !== ctx.uid) throw new ToolError("NOT_ORGANIZER", "Only the organizer can change this tournament.");
+  return { ref: snap.ref, id: snap.id, t };
+}
+
+function requireOpenTournament(t: DocumentData) {
+  if (t.finished === true) throw new ToolError("TOURNAMENT_CLOSED", "This tournament has finished.");
+  const status = t.statusRaw ?? "scheduled";
+  if (status === "cancelled") throw new ToolError("TOURNAMENT_CLOSED", "This tournament is already cancelled.");
+  if (status !== "scheduled") throw new ToolError("TOURNAMENT_CLOSED", `This tournament can't be changed here (status ${status}).`);
+}
+
+/** Unique players across the tournament's registrations: who onTournamentCancelled notifies. */
+async function registeredPlayerCount(ctx: ToolContext, tournamentId: string): Promise<number> {
+  const regs = await ctx.db.collection("registrations").where("tournamentId", "==", tournamentId).get();
+  const ids = new Set<string>();
+  for (const d of regs.docs) for (const id of registrationPlayerIds(d.data() as RegistrationDoc)) ids.add(id);
+  return ids.size;
+}
+
+export interface EditTournamentInput {
+  tournament_id: string;
+  confirm?: boolean;
+  idempotency_key?: string;
+  title?: string;
+  start?: string;
+  time_zone?: string;
+  registration_deadline?: string | null;
+  duration_minutes?: number;
+  location?: string;
+  location_address?: string;
+  location_latitude?: number;
+  location_longitude?: number;
+  postal_code?: string;
+  prize_info?: string | null;
+}
+
+/** Tool input -> Firestore update values (Timestamps for dates). Validates like validateCreateTournament. */
+export function tournamentEditValues(a: EditTournamentInput, t: DocumentData, now = Date.now()): Record<string, unknown> {
+  const u: Record<string, unknown> = {};
+  if (a.title !== undefined) {
+    const title = a.title.trim();
+    if (title.length < 3 || title.length > 100) throw new ToolError("INVALID_ARGUMENT", "Title must be 3-100 characters.");
+    u.title = title;
+  }
+  if (a.location !== undefined) {
+    if (a.location.trim().length < 2) throw new ToolError("INVALID_ARGUMENT", "Location is required.");
+    u.location = a.location.trim();
+  }
+  if (a.location_address !== undefined) u.locationAddress = a.location_address.trim();
+  if (a.location_latitude !== undefined) u.locationLatitude = a.location_latitude;
+  if (a.location_longitude !== undefined) u.locationLongitude = a.location_longitude;
+  if (a.postal_code !== undefined) u.postalCode = a.postal_code.trim();
+  if (a.prize_info !== undefined) u.prizeInfo = a.prize_info === null ? null : a.prize_info.trim();
+  if (a.duration_minutes !== undefined) {
+    if (!Number.isInteger(a.duration_minutes) || a.duration_minutes < 15 || a.duration_minutes > 720) {
+      throw new ToolError("INVALID_ARGUMENT", "Duration must be between 15 and 720 minutes.");
+    }
+    u.durationMinutes = a.duration_minutes;
+  }
+  let start = toDate(t.date);
+  if (a.start !== undefined) {
+    const d = toDate(a.start);
+    if (!d) throw new ToolError("INVALID_ARGUMENT", "start must be ISO 8601 with offset.");
+    if (d.getTime() < now + MIN_LEAD_MS) throw new ToolError("INVALID_ARGUMENT", "The tournament must be at least 1 hour in the future.");
+    start = d;
+    u.date = Timestamp.fromDate(d);
+    // Never leave a tournament without a real zone (the app falls back to UTC).
+    u.timeZone = resolveTimeZone(a.time_zone, a.start, d, isValidTimeZone(t.timeZone) && t.timeZone !== "UTC" ? t.timeZone : "America/Chicago");
+  } else if (a.time_zone !== undefined) {
+    if (!isValidTimeZone(a.time_zone)) throw new ToolError("INVALID_ARGUMENT", "time_zone must be an IANA zone, e.g. America/Chicago.");
+    u.timeZone = a.time_zone;
+  }
+  let deadline = toDate(t.registrationDeadline);
+  if (a.registration_deadline !== undefined) {
+    if (a.registration_deadline === null) {
+      deadline = null;
+      u.registrationDeadline = null;
+    } else {
+      const d = toDate(a.registration_deadline);
+      if (!d) throw new ToolError("INVALID_ARGUMENT", "registration_deadline must be ISO 8601 with offset.");
+      if (d.getTime() <= now) throw new ToolError("INVALID_ARGUMENT", "The registration deadline must be in the future.");
+      deadline = d;
+      u.registrationDeadline = Timestamp.fromDate(d);
+    }
+  }
+  if (("date" in u || "registrationDeadline" in u) && deadline && start && deadline.getTime() >= start.getTime()) {
+    throw new ToolError("INVALID_ARGUMENT", "The registration deadline must be before the tournament start. Pass a new registration_deadline too.");
+  }
+  return u;
+}
+
+function plain(v: unknown): unknown {
+  return v instanceof Timestamp ? v.toDate().toISOString() : v ?? null;
+}
+
+/** current -> new per field, dropping no-ops. */
+export function tournamentEditChanges(t: DocumentData, u: Record<string, unknown>) {
+  const out: Array<{ field: string; current: unknown; new: unknown }> = [];
+  for (const [field, next] of Object.entries(u)) {
+    const cur = plain(t[field]);
+    const nv = plain(next);
+    if (cur === nv) continue;
+    out.push({ field, current: cur, new: nv });
+  }
+  return out;
+}
+
+export async function editTournament(ctx: ToolContext, a: EditTournamentInput) {
+  requireScope(ctx, "tournaments:write");
+  const prepare = async () => {
+    const { ref, id, t } = await loadOrganizedTournament(ctx, a.tournament_id);
+    requireOpenTournament(t);
+    const u = tournamentEditValues(a, t);
+    const changes = tournamentEditChanges(t, u);
+    if (t.drawMade === true) {
+      const locked = changes.filter((c) => TOURNAMENT_LOCKED_AFTER_DRAW.has(c.field)).map((c) => c.field);
+      if (locked.length > 0) {
+        throw new ToolError("DRAW_MADE", `The draw is already made, so ${locked.join(", ")} can't change here. Reset the draw in the app first.`);
+      }
+    }
+    return { ref, id, t, u, changes };
+  };
+
+  if (!a.confirm) {
+    const { id, t, changes } = await prepare();
+    if (changes.length === 0) return { status: "no_changes", tournament: tournamentSummary(ctx, id, t) };
+    const zone = (changes.find((c) => c.field === "timeZone")?.new as string | undefined) ?? t.timeZone;
+    const shown = changes.map((c) => (c.field === "date" || c.field === "registrationDeadline")
+      ? { field: c.field === "date" ? "start" : c.field, current: when(toDate(c.current), t.timeZone), new: when(toDate(c.new), zone) }
+      : c);
+    const timeMoved = changes.some((c) => c.field === "date");
+    const regs = timeMoved ? await registeredPlayerCount(ctx, id) : 0;
+    return {
+      status: "preview",
+      action: "edit",
+      tournament: tournamentSummary(ctx, id, t),
+      changes: shown,
+      ...(timeMoved && regs > 0
+        ? { warning: `${regs} registered player(s) are NOT notified automatically when the date changes; the organizer should tell them.` }
+        : {}),
+      nextStep: "Show the user each change (current -> new). Only after they agree, call again with the same fields and confirm: true.",
+    };
+  }
+
+  return withIdempotency(ctx, "edit_tournament", a.idempotency_key, async () => {
+    const { ref, id, changes } = await prepare();
+    if (changes.length === 0) {
+      const snap = await ref.get();
+      return { status: "no_changes", tournament: tournamentSummary(ctx, id, snap.data() ?? {}) };
+    }
+    await ctx.db.runTransaction(async (tx) => {
+      const snap = await tx.get(ref);
+      const cur = snap.data();
+      if (!cur || cur.createdBy !== ctx.uid) throw new ToolError("NOT_ORGANIZER", "Only the organizer can change this tournament.");
+      requireOpenTournament(cur);
+      const u2 = tournamentEditValues(a, cur);
+      if (cur.drawMade === true && Object.keys(u2).some((k) => TOURNAMENT_LOCKED_AFTER_DRAW.has(k) && plain(u2[k]) !== plain(cur[k]))) {
+        throw new ToolError("DRAW_MADE", "The draw was made in the meantime; the date can't change here.");
+      }
+      const update: DocumentData = {};
+      for (const [k, v] of Object.entries(u2)) {
+        if (!(TOURNAMENT_EDITABLE as readonly string[]).includes(k)) continue; // defence in depth
+        update[k] = v === null ? FieldValue.delete() : v;
+      }
+      tx.update(ref, update);
+    });
+    const after = (await ref.get()).data() ?? {};
+    return {
+      status: "updated",
+      changedFields: changes.map((c) => (c.field === "date" ? "start" : c.field)),
+      tournament: tournamentSummary(ctx, id, after),
+    };
+  });
+}
+
+export async function cancelTournament(ctx: ToolContext, a: { tournament_id: string; confirm?: boolean; idempotency_key?: string }) {
+  requireScope(ctx, "tournaments:write");
+  if (!a.confirm) {
+    const { id, t } = await loadOrganizedTournament(ctx, a.tournament_id);
+    if (t.statusRaw === "cancelled") return { status: "already_cancelled", tournament: tournamentSummary(ctx, id, t) };
+    requireOpenTournament(t);
+    const players = await registeredPlayerCount(ctx, id);
+    return {
+      status: "preview",
+      action: "cancel",
+      tournament: tournamentSummary(ctx, id, t),
+      willNotify: { registeredPlayers: players },
+      note: "Every registered player (partners and roster members included) gets a \"Tournament Cancelled\" notification. Can't be undone here.",
+      nextStep: "Tell the user which tournament will be cancelled and how many players will be notified. Only after they agree, call again with { tournament_id, confirm: true }.",
+    };
+  }
+  return withIdempotency(ctx, "cancel_tournament", a.idempotency_key, async () => {
+    const { ref, id } = await loadOrganizedTournament(ctx, a.tournament_id);
+    const players = await registeredPlayerCount(ctx, id);
+    const already = await ctx.db.runTransaction(async (tx) => {
+      const snap = await tx.get(ref);
+      const cur = snap.data();
+      if (!cur || cur.createdBy !== ctx.uid) throw new ToolError("NOT_ORGANIZER", "Only the organizer can change this tournament.");
+      if (cur.statusRaw === "cancelled") return true;
+      requireOpenTournament(cur);
+      // Exactly the status change triggers/onTournamentCancelled.ts reacts to.
+      tx.update(ref, { statusRaw: "cancelled" });
+      return false;
+    });
+    const after = (await ref.get()).data() ?? {};
+    return already
+      ? { status: "already_cancelled", tournament: tournamentSummary(ctx, id, after) }
+      : { status: "cancelled", notified: { registeredPlayers: players }, tournament: tournamentSummary(ctx, id, after) };
   });
 }

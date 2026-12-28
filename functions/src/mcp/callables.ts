@@ -1,4 +1,4 @@
-import { createSession, joinSession, leaveSession } from "../callables/openPlay";
+import { cancelSession, createSession, finishSession, joinSession, leaveSession, updateSession } from "../callables/openPlay";
 import { submitFeedback } from "../callables/feedback";
 import { ratePlayer } from "../callables/ratings";
 import { register } from "../callables/registrations";
@@ -16,10 +16,15 @@ import { register } from "../callables/registrations";
  *
  * Before adding a callable here, check it does not rely on App Check, on
  * auth.token fields beyond uid, or on rawRequest. Each one below was checked
- * on 2026-12-28 and reads only auth.uid.
+ * on 2026-12-28 and reads only auth.uid. updateSession, cancelSession and
+ * finishSession were checked the same way on 2026-12-28 (host check is
+ * hostId === auth.uid; CALLABLE_OPTS sets no enforceAppCheck).
  */
 export const MCP_CALLABLES = {
   createSession,
+  updateSession,
+  cancelSession,
+  finishSession,
   joinSession,
   leaveSession,
   submitFeedback,
