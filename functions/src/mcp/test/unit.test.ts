@@ -6,7 +6,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createHash, randomBytes } from "crypto";
-import { parseScopes, setConfigForTests, getConfig, ALL_SCOPES, DEFAULT_SCOPES, SCOPES } from "../config";
+import { parseScopes, setConfigForTests, getConfig, ALL_SCOPES, DEFAULT_SCOPES, SCOPES, parseHops } from "../config";
 import { ratingsToPin } from "../tools/player";
 import { pkceMatches, signAccessToken, verifyAccessToken, sha256 } from "../tokens";
 import { grantMatchesToken, validRedirectUri } from "../store";
@@ -256,6 +256,13 @@ test("rate-limit IP is the right-most X-Forwarded-For hop (left side is client-c
   assert.equal(clientIp({ "x-forwarded-for": "9.9.9.9" }), "9.9.9.9");
   assert.equal(clientIp({ "x-forwarded-for": "1.1.1.1, 9.9.9.9, 10.0.0.1" }, undefined, 1), "9.9.9.9");
   assert.equal(clientIp({}, "8.8.8.8"), "8.8.8.8");
+  // MCP_TRUSTED_PROXY_HOPS parsing: 0..2, anything else -> 0
+  assert.equal(parseHops("1"), 1);
+  assert.equal(parseHops(" 2 "), 2);
+  assert.equal(parseHops("3"), 0);
+  assert.equal(parseHops("-1"), 0);
+  assert.equal(parseHops("abc"), 0);
+  assert.equal(parseHops(""), 0);
 });
 
 test("access token must match its grant's user, client and scopes", () => {

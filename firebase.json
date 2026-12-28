@@ -22,6 +22,22 @@
       ]
     }
   ],
+  "hosting": [
+    {
+      "target": "mcp",
+      "public": "mcp-hosting",
+      "ignore": ["firebase.json", "**/.*"],
+      "rewrites": [
+        {
+          "source": "**",
+          "function": {
+            "functionId": "tournmateMcp",
+            "region": "us-central1"
+          }
+        }
+      ]
+    }
+  ],
   "emulators": {
     "auth": {
       "port": 9099
