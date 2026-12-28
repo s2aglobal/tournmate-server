@@ -285,6 +285,7 @@ test("full tool flow with all scopes", async () => {
   assert.match(JSON.stringify(fAfter), /SESSION_CLOSED/);
 
   // tournaments
+  await Promise.all((await db.collection("mcpRateLimits").get()).docs.map((x) => x.ref.delete())); // test budget only
   const ts = data(await c.callTool({ name: "search_tournaments", arguments: { sport: "badminton", open_for_registration: true } }));
   assert.equal(ts.tournaments.length, 1);
   const reg = data(await c.callTool({ name: "join_tournament", arguments: { tournament_id: ts.tournaments[0].id } }));
