@@ -1,6 +1,7 @@
 import { DocumentData, Timestamp } from "firebase-admin/firestore";
 import { FEEDBACK_TAGS } from "../../callables/feedback";
 import { playerById, playerForUid, sameId } from "../../services/identity";
+import { isJunior } from "../../services/family";
 import { resolveEloRatings, DEFAULT_ELO } from "../../services/elo";
 import { reviewerDisplayName } from "../../services/ratings";
 import { parseSportType, SportType } from "../../types";
@@ -334,7 +335,8 @@ export async function listPlayedWith(ctx: ToolContext) {
   const players = [];
   for (const [id, info] of [...seen.entries()].slice(0, 40)) {
     const pl = await playerById(ctx.db, id);
-    if (pl) players.push({ ...publicPlayer(pl.id, pl.data), ...info });
+    // Kids can't be rated (ratePlayer refuses them), so they're never offered.
+    if (pl && !isJunior(pl.data)) players.push({ ...publicPlayer(pl.id, pl.data), ...info });
   }
   return { players, note: `Open-play partners from the last ${PLAYED_WITH_DAYS} days.` };
 }
