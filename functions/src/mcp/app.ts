@@ -55,7 +55,7 @@ export function createMcpApp(deps: AppDeps) {
     const oauth: OAuthDeps = { db: deps.db, cfg, verifyIdToken: deps.verifyIdToken, userStillValid: deps.userStillValid };
     const path = (req.path || "/").replace(/\/+$/, "") || "/";
     res.set("X-Content-Type-Options", "nosniff");
-    const ip = clientIp(req.headers as Record<string, unknown>, req.ip);
+    const ip = clientIp(req.headers as Record<string, unknown>, req.ip, cfg.trustedProxyHops);
 
     try {
       if (path !== "/authorize" && path !== "/authorize/decision") cors(res);

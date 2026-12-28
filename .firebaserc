@@ -3,5 +3,15 @@
     "default": "tournmate-dev",
     "dev": "tournmate-dev",
     "prod": "tournmate-prod"
-  }
+  },
+  "targets": {
+    "tournmate-dev": {
+      "hosting": {
+        "mcp": [
+          "tournmate-mcp-dev"
+        ]
+      }
+    }
+  },
+  "etags": {}
 }
