@@ -1,4 +1,5 @@
 import { defineSecret, defineString } from "firebase-functions/params";
+import { websiteUrlFor } from "./links";
 
 /*
  * MCP server configuration.
@@ -51,6 +52,8 @@ export interface McpConfig {
   firebaseAuthDomain: string;
   projectId: string;
   trustedProxyHops: number;
+  /** TournMate website for this project (sign-up hand-off), derived from projectId. */
+  websiteUrl: string;
 }
 
 let override: Partial<McpConfig> | null = null;
@@ -88,7 +91,9 @@ export function getConfig(): McpConfig {
     firebaseAuthDomain: override?.firebaseAuthDomain ?? read(() => MCP_FIREBASE_AUTH_DOMAIN.value(), ""),
     projectId: override?.projectId ?? process.env.GCLOUD_PROJECT ?? process.env.GOOGLE_CLOUD_PROJECT ?? "",
     trustedProxyHops: override?.trustedProxyHops ?? parseHops(read(() => MCP_TRUSTED_PROXY_HOPS.value(), "0")),
+    websiteUrl: "",
   };
+  cfg.websiteUrl = stripSlash(override?.websiteUrl ?? websiteUrlFor(cfg.projectId));
   if (!cfg.publicUrl.startsWith("https://") && !/^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?/.test(cfg.publicUrl)) {
     throw new Error("MCP_PUBLIC_URL must be an https:// origin (http://localhost allowed for local testing).");
   }

@@ -194,7 +194,9 @@ export async function handleAuthorizeGet(deps: OAuthDeps, req: Request, res: Res
     },
     firebase: { apiKey: deps.cfg.firebaseWebApiKey, authDomain: deps.cfg.firebaseAuthDomain, projectId: deps.cfg.projectId },
     authorizeUrl: authorizeUrlFor(deps.cfg, p),
+    websiteUrl: deps.cfg.websiteUrl,
     accountReady: (req.query as Record<string, unknown>).account_ready === "1",
+    switchAccount: (req.query as Record<string, unknown>).switch_account === "1",
   });
   noStore(res);
   res.set("Content-Security-Policy", csp);
@@ -235,7 +237,7 @@ export async function handleAuthorizeDecision(deps: OAuthDeps, req: Request, res
   // them to finish sign-up on tournmate.com, which includes the 13+ date-of-birth check.
   if (!(await playerForUid(deps.db, uid))) {
     noStore(res);
-    res.status(200).type("html").send(needsProfilePage(authorizeUrlFor(deps.cfg, p)));
+    res.status(200).type("html").send(needsProfilePage(deps.cfg.websiteUrl, authorizeUrlFor(deps.cfg, p)));
     return;
   }
   const code = await issueCode(deps.db, {

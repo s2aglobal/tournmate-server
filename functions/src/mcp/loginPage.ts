@@ -1,7 +1,7 @@
-import { APP_STORE_URL, PLAY_STORE_URL, websiteHandoffUrl } from "./links";
 import { randomBytes } from "crypto";
 import { SCOPES, Scope } from "./config";
 import { ClientIdentity } from "./clientTrust";
+import { APP_STORE_URL, PLAY_STORE_URL, websiteHandoffUrl } from "./links";
 
 export function esc(s: string): string {
   return s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#39;" }[c]!));
@@ -26,8 +26,12 @@ export interface LoginPageInput {
   firebase: { apiKey: string; authDomain: string; projectId: string };
   /** This page's own address (GET /authorize with the same params), so tournmate.com can send people back. */
   authorizeUrl: string;
+  /** TournMate website for this project (sign-up hand-off). */
+  websiteUrl: string;
   /** Set when the user just came back from creating their account on tournmate.com. */
   accountReady?: boolean;
+  /** Set by "Use a different account": sign out any remembered login before showing the page. */
+  switchAccount?: boolean;
 }
 
 /**
@@ -133,7 +137,7 @@ ${trust}
   <div class="field"><label for="password">Password</label><input id="password" type="password" autocomplete="current-password" placeholder="Your TournMate password"></div>
   <button id="emailBtn" class="primary" type="button">Log In</button>
   <div class="center"><button id="forgotBtn" class="linkbtn" type="button">Forgot password?</button></div>
-  <div class="newuser">New to TournMate? <a href="${esc(websiteHandoffUrl(input.authorizeUrl, "signup"))}">Create an account</a>
+  <div class="newuser">New to TournMate? <a href="${esc(websiteHandoffUrl(input.websiteUrl, input.authorizeUrl, "signup"))}">Create an account</a>
     <span class="stores">or get the app: <a href="${APP_STORE_URL}">App Store</a> &middot; <a href="${PLAY_STORE_URL}">Google Play</a></span></div>
 </div>
 <div id="consent" class="hidden">
@@ -244,15 +248,19 @@ ${trust}
     catch (e) { say(/invalid-email/.test(String(e && (e.code || e.message))) ? "Please enter a valid email address." : "Could not send reset email. Check the email address."); }
     finally { setBusy(signInButtons, false); }
   };
-  ${input.accountReady ? `say("Your TournMate account is ready. Sign in with it to finish connecting.", "success");` : ""}
+  const readyNote = ${input.accountReady ? JSON.stringify("Your TournMate account is ready. Sign in with it if asked, then tap Allow to finish connecting. If your assistant says the sign-in expired, start connecting again from your assistant.") : '""'};
+  if (readyNote) say(readyNote, "success");
+  // "Use a different account": forget the remembered login before showing anything.
+  let switching = ${input.switchAccount ? "true" : "false"};
+  if (switching) auth.signOut().catch(() => {}).finally(() => { switching = false; });
   $("switchBtn").onclick = async () => { await auth.signOut().catch(() => {}); showSignIn(); };
   auth.onAuthStateChanged((u) => {
-    if (!u) return;
+    if (!u || switching) return;
     const label = u.email || u.displayName || "your account";
     $("who").textContent = label;
     $("avatar").textContent = (u.displayName || u.email || "T").trim().charAt(0).toUpperCase();
     $("subtitle").textContent = "Review what this app can do.";
-    say("");
+    if (readyNote) say(readyNote, "success"); else say("");
     $("signin").classList.add("hidden");
     $("consent").classList.remove("hidden");
   });
@@ -317,8 +325,10 @@ export function errorPage(message: string): string {
  * connected: the user finishes sign-up on tournmate.com (email check, 13+ date
  * of birth, profile), which sends them back here.
  */
-export function needsProfilePage(authorizeUrl: string): string {
-  const setup = esc(websiteHandoffUrl(authorizeUrl, "login"));
+export function needsProfilePage(websiteUrl: string, authorizeUrl: string): string {
+  const setup = esc(websiteHandoffUrl(websiteUrl, authorizeUrl, "login"));
+  const other = new URL(authorizeUrl);
+  other.searchParams.set("switch_account", "1");
   const btn = "display:block;padding:12px 24px;border-radius:12px;font-weight:600;font-size:.95rem;text-decoration:none;margin-top:12px";
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="robots" content="noindex"><title>Finish setting up · TournMate</title></head>
 <body style="margin:0;min-height:100vh;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:40px 20px;background:#F8FAFC;font-family:-apple-system,BlinkMacSystemFont,'SF Pro Display','Segoe UI',Roboto,sans-serif;color:#1E293B;line-height:1.55;box-sizing:border-box">
@@ -326,9 +336,9 @@ export function needsProfilePage(authorizeUrl: string): string {
 <div style="max-width:440px;width:100%;box-sizing:border-box;background:#fff;border-radius:24px;padding:48px 40px;box-shadow:0 4px 24px rgba(0,0,0,.06),0 1px 4px rgba(0,0,0,.04);text-align:center">
 <h1 style="margin:0 0 12px;font-size:1.6rem;font-weight:800;color:#0F172A;letter-spacing:-.03em">One more step</h1>
 <p style="margin:0 0 8px;color:#64748B;font-size:.95rem">You're signed in, but there's no TournMate profile for this account yet. Nothing has been connected.</p>
-<p style="margin:0 0 20px;color:#64748B;font-size:.95rem">Create your free profile on tournmate.com (it takes a minute). Sign in there with the same account, and we'll bring you back here to finish connecting.</p>
+<p style="margin:0 0 20px;color:#64748B;font-size:.95rem">Create your free profile on the TournMate website (it takes a minute). Sign in there with the same account, and we'll bring you back here to finish connecting.</p>
 <a href="${setup}" style="${btn};background:#7D38ED;color:#fff">Create your profile</a>
-<a href="${esc(authorizeUrl)}" style="${btn};border:1.5px solid #E2E8F0;color:#0F172A">Use a different account</a>
+<a href="${esc(other.toString())}" style="${btn};border:1.5px solid #E2E8F0;color:#0F172A">Use a different account</a>
 <p style="margin:22px 0 0;font-size:.85rem;color:#64748B">Prefer the app? <a href="${APP_STORE_URL}" style="color:#7D38ED;font-weight:600;text-decoration:none">App Store</a> &middot; <a href="${PLAY_STORE_URL}" style="color:#7D38ED;font-weight:600;text-decoration:none">Google Play</a></p></div>
 <p style="margin-top:24px;font-size:.8rem;color:#94A3B8">Need a hand? <a href="mailto:contact@s2agloballlc.com" style="color:#64748B;text-decoration:none">contact@s2agloballlc.com</a></p>
 </body></html>`;

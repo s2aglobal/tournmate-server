@@ -6,7 +6,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createHash, randomBytes } from "crypto";
-import { parseScopes, setConfigForTests, getConfig, ALL_SCOPES, DEFAULT_SCOPES, SCOPES, parseHops } from "../config";
+import { parseScopes, setConfigForTests, getConfig, ALL_SCOPES, DEFAULT_SCOPES, SCOPES, parseHops, Scope } from "../config";
 import { ratingsToPin } from "../tools/player";
 import { pkceMatches, signAccessToken, verifyAccessToken, sha256 } from "../tokens";
 import { grantMatchesToken, validRedirectUri } from "../store";
@@ -16,7 +16,7 @@ import { MCP_CALLABLES } from "../callables";
 import { authorizationServerMetadata, protectedResourceMetadata } from "../oauth";
 import { ugc, decodeCursor, encodeCursor, distanceKm, when } from "../tools/common";
 import { loginPage, esc, needsProfilePage } from "../loginPage";
-import { websiteHandoffUrl, GET_STARTED_MESSAGE, APP_STORE_URL, PLAY_STORE_URL } from "../links";
+import { websiteHandoffUrl, getStartedMessage, websiteUrlFor, APP_STORE_URL, PLAY_STORE_URL } from "../links";
 import { EDIT_LOCKED_FIELDS, editChanges, editPayload, notifyCounts, zoneForEdit } from "../tools/openPlay";
 import { TOOLS } from "../mcpServer";
 import { TOURNAMENT_EDITABLE, TOURNAMENT_SERVER_FIELDS, tournamentEditChanges, tournamentEditValues } from "../tools/tournaments";
@@ -129,6 +129,7 @@ test("login page escapes the client name and sets a nonce CSP", () => {
     params: { state: "\"><img src=x>" },
     firebase: { apiKey: "placeholder", authDomain: "example.invalid", projectId: "demo" },
     authorizeUrl: "https://mcp.tournmate.com/authorize?client_id=c&state=s",
+    websiteUrl: "https://www.tournmate.com",
   });
   assert.ok(!html.includes("<script>alert(1)</script>"));
   assert.ok(html.includes(esc("<script>alert(1)</script>")));
@@ -228,6 +229,7 @@ test("consent page: unknown clients get a warning and the redirect host in bold;
     params: { redirect_uri: "https://evil.example/oauth/cb" },
     firebase: { apiKey: "placeholder", authDomain: "example.invalid", projectId: "demo" },
     authorizeUrl: "https://mcp.tournmate.com/authorize?client_id=c&state=s",
+    websiteUrl: "https://www.tournmate.com",
   }).html;
   assert.match(fake, /hasn't verified this app/);
   assert.match(fake, /<strong>evil\.example<\/strong>/);
@@ -238,6 +240,7 @@ test("consent page: unknown clients get a warning and the redirect host in bold;
     params: { redirect_uri: "https://agent.meta.ai/api/hatch/oauth/callback" },
     firebase: { apiKey: "placeholder", authDomain: "example.invalid", projectId: "demo" },
     authorizeUrl: "https://mcp.tournmate.com/authorize?client_id=c&state=s",
+    websiteUrl: "https://www.tournmate.com",
   }).html;
   assert.match(muse, /Verified app/);
   assert.match(muse, /<strong>agent\.meta\.ai<\/strong>/);
@@ -410,9 +413,10 @@ test("new users: sign-up link hands off to tournmate.com and comes back; Apple b
     params: { redirect_uri: "https://agent.meta.ai/api/hatch/oauth/callback" },
     firebase: { apiKey: "placeholder", authDomain: "example.invalid", projectId: "demo" },
     authorizeUrl: authz,
+    websiteUrl: "https://www.tournmate.com",
     accountReady: true,
   }).html;
-  const signup = new URL(websiteHandoffUrl(authz, "signup"));
+  const signup = new URL(websiteHandoffUrl("https://www.tournmate.com", authz, "signup"));
   assert.equal(signup.origin + signup.pathname, "https://www.tournmate.com/login");
   assert.equal(signup.searchParams.get("mode"), "signup");
   assert.equal(signup.searchParams.get("mcp_return"), authz);
@@ -421,10 +425,36 @@ test("new users: sign-up link hands off to tournmate.com and comes back; Apple b
   assert.match(html, /apple\.com/);
   assert.match(html, /account is ready/);
   assert.ok(html.includes(APP_STORE_URL) && html.includes(PLAY_STORE_URL));
-  const page = needsProfilePage(authz);
+  const page = needsProfilePage("https://www.tournmate.com", authz);
   assert.match(page, /no TournMate profile/);
   assert.match(page, /Nothing has been connected/);
-  assert.ok(page.includes(esc(websiteHandoffUrl(authz, "login"))));
+  assert.ok(page.includes(esc(websiteHandoffUrl("https://www.tournmate.com", authz, "login"))));
   assert.ok(!page.includes("mode=signup"));
-  assert.ok(GET_STARTED_MESSAGE.includes(APP_STORE_URL) && GET_STARTED_MESSAGE.includes(PLAY_STORE_URL));
+  assert.ok(page.includes("switch_account=1"), "different-account button signs out first");
+  const msg = getStartedMessage("https://www.tournmate.com");
+  assert.ok(msg.includes(APP_STORE_URL) && msg.includes(PLAY_STORE_URL) && msg.includes("https://www.tournmate.com/login"));
+});
+
+test("sign-up hand-off goes to the website of the same Firebase project", () => {
+  assert.equal(websiteUrlFor("tournmate-dev"), "https://dev.tournmate.com");
+  assert.equal(websiteUrlFor("tournmate-prod"), "https://www.tournmate.com");
+  const authz = "https://tournmate-mcp-dev.web.app/authorize?client_id=c";
+  assert.ok(websiteHandoffUrl(websiteUrlFor("tournmate-dev"), authz, "signup").startsWith("https://dev.tournmate.com/login?"));
+  assert.ok(getStartedMessage(websiteUrlFor("tournmate-dev")).includes("https://dev.tournmate.com/login"));
+});
+
+test("connect page keeps the account-ready note on the Allow screen and can sign out first", () => {
+  const base = {
+    client: identifyClient("Muse", "https://agent.meta.ai/api/hatch/oauth/callback"),
+    scopes: ["profile:read"] as Scope[],
+    params: { redirect_uri: "https://agent.meta.ai/api/hatch/oauth/callback" },
+    firebase: { apiKey: "placeholder", authDomain: "example.invalid", projectId: "demo" },
+    authorizeUrl: "https://mcp.tournmate.com/authorize?client_id=c",
+    websiteUrl: "https://www.tournmate.com",
+  };
+  const ready = loginPage({ ...base, accountReady: true }).html;
+  assert.match(ready, /if \(readyNote\) say\(readyNote, "success"\); else say\(""\)/);
+  assert.match(ready, /start connecting again from your assistant/);
+  assert.match(loginPage({ ...base, switchAccount: true }).html, /let switching = true;/);
+  assert.match(loginPage(base).html, /let switching = false;/);
 });

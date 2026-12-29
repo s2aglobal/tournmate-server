@@ -1,4 +1,3 @@
-import { GET_STARTED_MESSAGE } from "../links";
 import { DocumentData, Timestamp } from "firebase-admin/firestore";
 import { FEEDBACK_TAGS } from "../../callables/feedback";
 import { playerById, playerForUid, sameId } from "../../services/identity";
@@ -12,10 +11,11 @@ import { liveSports, tournamentSummary } from "./tournaments";
 import {
   ToolContext, ToolError, appLink, distanceKm, idsOf, num, requireScope, runCallable, toDate, ugc, when, withIdempotency,
 } from "./common";
+import { getStartedMessage } from "../links";
 
 async function me(ctx: ToolContext) {
   const p = await playerForUid(ctx.db, ctx.uid);
-  if (!p) throw new ToolError("NO_PROFILE", GET_STARTED_MESSAGE);
+  if (!p) throw new ToolError("NO_PROFILE", getStartedMessage(ctx.cfg.websiteUrl));
   return p;
 }
 
@@ -161,7 +161,7 @@ export async function updatePreferredSport(ctx: ToolContext, a: { sport: string;
   return withIdempotency(ctx, "update_preferred_sport", a.idempotency_key, async () => {
     return ctx.db.runTransaction(async (tx) => {
       const p = await playerForUid(ctx.db, ctx.uid, tx);
-      if (!p) throw new ToolError("NO_PROFILE", GET_STARTED_MESSAGE);
+      if (!p) throw new ToolError("NO_PROFILE", getStartedMessage(ctx.cfg.websiteUrl));
       const from = parseSportType(p.data.preferredSport ?? "badminton");
       if (from === target) return { status: "unchanged", preferredSport: target };
       const pin = ratingsToPin(p.data.elo, p.data.eloRatings, from, target);
