@@ -9,6 +9,7 @@ import {
   withIdempotency, dropUndefined,
   resolveTimeZone, isValidTimeZone,
 } from "./common";
+import { getStartedMessage } from "../links";
 
 /** registrationCount is server-kept; participantsCount is the older app-written count. */
 function entries(t: DocumentData): number {
@@ -271,7 +272,7 @@ async function publishTournament(ctx: ToolContext, draftId: string | undefined) 
       throw e;
     }
     const me = await tx.get(ctx.db.collection("players").where("firebaseUid", "==", ctx.uid).limit(1));
-    if (me.empty) throw new ToolError("NO_PROFILE", "Finish setting up your TournMate profile in the app first.");
+    if (me.empty) throw new ToolError("NO_PROFILE", getStartedMessage(ctx.cfg.websiteUrl));
     const recent = await tx.get(ctx.db.collection("tournaments").where("createdBy", "==", ctx.uid).where("createdAt", ">", dayAgo));
     if (recent.size >= MAX_CREATES_PER_DAY) {
       throw new ToolError("RATE_LIMITED", `You can create up to ${MAX_CREATES_PER_DAY} tournaments a day.`);

@@ -1,6 +1,7 @@
 import { randomBytes } from "crypto";
 import { SCOPES, Scope } from "./config";
 import { ClientIdentity } from "./clientTrust";
+import { APP_STORE_URL, PLAY_STORE_URL, websiteHandoffUrl } from "./links";
 
 export function esc(s: string): string {
   return s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#39;" }[c]!));
@@ -23,6 +24,14 @@ export interface LoginPageInput {
   /** OAuth params echoed back on the decision POST. */
   params: Record<string, string>;
   firebase: { apiKey: string; authDomain: string; projectId: string };
+  /** This page's own address (GET /authorize with the same params), so tournmate.com can send people back. */
+  authorizeUrl: string;
+  /** TournMate website for this project (sign-up hand-off). */
+  websiteUrl: string;
+  /** Set when the user just came back from creating their account on tournmate.com. */
+  accountReady?: boolean;
+  /** Set by "Use a different account": sign out any remembered login before showing the page. */
+  switchAccount?: boolean;
 }
 
 /**
@@ -104,6 +113,10 @@ export function loginPage(input: LoginPageInput): { html: string; csp: string } 
   ul.scopes li:last-child{border-bottom:0}
   .tick{flex:none;margin-right:12px;width:22px;height:22px;border-radius:50%;background:rgba(125,56,237,.1);color:var(--purple);display:flex;align-items:center;justify-content:center;font-size:.72rem;font-weight:800;margin-top:1px}
   .hidden{display:none}
+  .secondary+.secondary{margin-top:12px}
+  .newuser{margin-top:22px;padding-top:18px;border-top:1px solid var(--g100);text-align:center;font-size:.9rem;color:var(--g500)}
+  .newuser a{color:var(--purple);font-weight:600;text-decoration:none}.newuser a:hover{text-decoration:underline}
+  .newuser .stores{display:block;margin-top:6px;font-size:.82rem}
   .muted{color:var(--g500);font-size:.82rem;text-align:center;margin:4px 0 18px}
   footer{position:relative;z-index:1;margin-top:24px;font-size:.8rem;color:var(--g400);text-align:center}
   footer a{color:var(--g500);text-decoration:none;margin:0 6px}footer a:hover{color:var(--purple)}
@@ -118,11 +131,14 @@ ${trust}
 <div id="alert" class="alert hidden" role="alert" aria-live="polite"></div>
 <div id="signin">
   <button id="googleBtn" class="secondary" type="button"><svg viewBox="0 0 48 48" aria-hidden="true"><path fill="#EA4335" d="M24 9.5c3.5 0 6.6 1.2 9.1 3.6l6.8-6.8C35.8 2.4 30.3 0 24 0 14.6 0 6.6 5.4 2.6 13.3l7.9 6.1C12.4 13.7 17.7 9.5 24 9.5z"/><path fill="#4285F4" d="M46.5 24.5c0-1.6-.1-3.1-.4-4.5H24v9h12.7c-.6 3-2.3 5.5-4.8 7.2l7.7 6c4.5-4.2 6.9-10.3 6.9-17.7z"/><path fill="#FBBC05" d="M10.5 28.6c-.5-1.4-.8-3-.8-4.6s.3-3.2.8-4.6l-7.9-6.1C1 16.6 0 20.2 0 24s1 7.4 2.6 10.7l7.9-6.1z"/><path fill="#34A853" d="M24 48c6.5 0 11.9-2.1 15.9-5.8l-7.7-6c-2.2 1.5-5 2.3-8.2 2.3-6.3 0-11.6-4.2-13.5-9.9l-7.9 6.1C6.6 42.6 14.6 48 24 48z"/></svg>Continue with Google</button>
+  <button id="appleBtn" class="secondary" type="button"><svg viewBox="0 0 24 24" aria-hidden="true" fill="#0F172A"><path d="M17.05 20.28c-.98.95-2.05.88-3.08.4-1.09-.5-2.08-.48-3.24 0-1.44.62-2.2.44-3.06-.4C2.79 15.25 3.51 7.59 9.05 7.31c1.35.07 2.29.74 3.08.8 1.18-.24 2.31-.93 3.57-.84 1.51.12 2.65.72 3.4 1.8-3.12 1.87-2.38 5.98.48 7.13-.57 1.5-1.31 2.99-2.54 4.09zM12.03 7.25c-.15-2.23 1.66-4.07 3.74-4.25.32 2.32-2.11 4.45-3.74 4.25z"/></svg>Continue with Apple</button>
   <div class="divider"><span>or</span></div>
   <div class="field"><label for="email">Email</label><input id="email" type="email" autocomplete="username" placeholder="you@example.com"></div>
   <div class="field"><label for="password">Password</label><input id="password" type="password" autocomplete="current-password" placeholder="Your TournMate password"></div>
   <button id="emailBtn" class="primary" type="button">Log In</button>
   <div class="center"><button id="forgotBtn" class="linkbtn" type="button">Forgot password?</button></div>
+  <div class="newuser">New to TournMate? <a href="${esc(websiteHandoffUrl(input.websiteUrl, input.authorizeUrl, "signup"))}">Create an account</a>
+    <span class="stores">or get the app: <a href="${APP_STORE_URL}">App Store</a> &middot; <a href="${PLAY_STORE_URL}">Google Play</a></span></div>
 </div>
 <div id="consent" class="hidden">
   <div class="who"><span class="avatar" id="avatar">T</span><div style="flex:1;min-width:0">Signed in as<strong id="who"></strong></div><button id="switchBtn" class="linkbtn" type="button">Not you?</button></div>
@@ -147,7 +163,7 @@ ${trust}
   const alertBox = $("alert");
   const say = (msg, kind) => { alertBox.textContent = msg || ""; alertBox.className = "alert " + (kind || "error") + (msg ? "" : " hidden"); };
   const clear = () => { say(""); $("email").classList.remove("invalid"); $("password").classList.remove("invalid"); };
-  const signInButtons = ["emailBtn", "googleBtn", "forgotBtn"];
+  const signInButtons = ["emailBtn", "googleBtn", "appleBtn", "forgotBtn"];
   const setBusy = (ids, busy, label) => {
     ids.forEach((id) => { $(id).disabled = busy; });
     if (label) $(label[0]).textContent = busy ? "Please wait..." : label[1];
@@ -210,6 +226,19 @@ ${trust}
     }
     finally { setBusy(signInButtons, false); }
   };
+  $("appleBtn").onclick = async () => {
+    clear();
+    setBusy(signInButtons, true);
+    try {
+      const apple = new firebase.auth.OAuthProvider("apple.com");
+      apple.addScope("email"); apple.addScope("name");
+      await auth.signInWithPopup(apple);
+    } catch (e) {
+      if (/popup-blocked/.test(String(e && (e.code || e.message)))) say("Your browser blocked the Apple sign-in window. Allow pop-ups for this page and try again.");
+      else if (!dismissed(e)) say("Apple sign-in failed. Please try again.");
+    }
+    finally { setBusy(signInButtons, false); }
+  };
   $("forgotBtn").onclick = async () => {
     clear();
     const email = $("email").value.trim();
@@ -219,14 +248,19 @@ ${trust}
     catch (e) { say(/invalid-email/.test(String(e && (e.code || e.message))) ? "Please enter a valid email address." : "Could not send reset email. Check the email address."); }
     finally { setBusy(signInButtons, false); }
   };
+  const readyNote = ${input.accountReady ? JSON.stringify("Your TournMate account is ready. Sign in with it if asked, then tap Allow to finish connecting. If your assistant says the sign-in expired, start connecting again from your assistant.") : '""'};
+  if (readyNote) say(readyNote, "success");
+  // "Use a different account": forget the remembered login before showing anything.
+  let switching = ${input.switchAccount ? "true" : "false"};
+  if (switching) auth.signOut().catch(() => {}).finally(() => { switching = false; });
   $("switchBtn").onclick = async () => { await auth.signOut().catch(() => {}); showSignIn(); };
   auth.onAuthStateChanged((u) => {
-    if (!u) return;
+    if (!u || switching) return;
     const label = u.email || u.displayName || "your account";
     $("who").textContent = label;
     $("avatar").textContent = (u.displayName || u.email || "T").trim().charAt(0).toUpperCase();
     $("subtitle").textContent = "Review what this app can do.";
-    say("");
+    if (readyNote) say(readyNote, "success"); else say("");
     $("signin").classList.add("hidden");
     $("consent").classList.remove("hidden");
   });
@@ -281,6 +315,31 @@ export function errorPage(message: string): string {
 <div role="alert" style="padding:12px 16px;border-radius:12px;font-size:.9rem;font-weight:500;background:rgba(239,68,68,.08);color:#EF4444;margin-bottom:20px">${esc(message)}</div>
 <p style="margin:0 0 24px;color:#64748B;font-size:.9rem">Close this window and start connecting again from your AI assistant.</p>
 <a href="https://www.tournmate.com/mcp/" style="display:block;padding:12px 24px;border:1.5px solid #E2E8F0;border-radius:12px;color:#0F172A;font-weight:600;font-size:.95rem;text-decoration:none">Connection help</a></div>
+<p style="margin-top:24px;font-size:.8rem;color:#94A3B8">Need a hand? <a href="mailto:contact@s2agloballlc.com" style="color:#64748B;text-decoration:none">contact@s2agloballlc.com</a></p>
+</body></html>`;
+}
+
+/**
+ * Shown after Allow when the signed-in Firebase login has no TournMate player
+ * profile (for example a first-time Google or Apple sign-in). Nothing is
+ * connected: the user finishes sign-up on tournmate.com (email check, 13+ date
+ * of birth, profile), which sends them back here.
+ */
+export function needsProfilePage(websiteUrl: string, authorizeUrl: string): string {
+  const setup = esc(websiteHandoffUrl(websiteUrl, authorizeUrl, "login"));
+  const other = new URL(authorizeUrl);
+  other.searchParams.set("switch_account", "1");
+  const btn = "display:block;padding:12px 24px;border-radius:12px;font-weight:600;font-size:.95rem;text-decoration:none;margin-top:12px";
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="robots" content="noindex"><title>Finish setting up · TournMate</title></head>
+<body style="margin:0;min-height:100vh;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:40px 20px;background:#F8FAFC;font-family:-apple-system,BlinkMacSystemFont,'SF Pro Display','Segoe UI',Roboto,sans-serif;color:#1E293B;line-height:1.55;box-sizing:border-box">
+<div style="display:flex;align-items:center;margin-bottom:22px;font-weight:700;font-size:1.2rem;color:#0F172A;letter-spacing:-.02em"><img src="${ICON_DATA_URI}" alt="" width="36" height="36" style="border-radius:8px;margin-right:10px">TournMate</div>
+<div style="max-width:440px;width:100%;box-sizing:border-box;background:#fff;border-radius:24px;padding:48px 40px;box-shadow:0 4px 24px rgba(0,0,0,.06),0 1px 4px rgba(0,0,0,.04);text-align:center">
+<h1 style="margin:0 0 12px;font-size:1.6rem;font-weight:800;color:#0F172A;letter-spacing:-.03em">One more step</h1>
+<p style="margin:0 0 8px;color:#64748B;font-size:.95rem">You're signed in, but there's no TournMate profile for this account yet. Nothing has been connected.</p>
+<p style="margin:0 0 20px;color:#64748B;font-size:.95rem">Create your free profile on the TournMate website (it takes a minute). Sign in there with the same account, and we'll bring you back here to finish connecting.</p>
+<a href="${setup}" style="${btn};background:#7D38ED;color:#fff">Create your profile</a>
+<a href="${esc(other.toString())}" style="${btn};border:1.5px solid #E2E8F0;color:#0F172A">Use a different account</a>
+<p style="margin:22px 0 0;font-size:.85rem;color:#64748B">Prefer the app? <a href="${APP_STORE_URL}" style="color:#7D38ED;font-weight:600;text-decoration:none">App Store</a> &middot; <a href="${PLAY_STORE_URL}" style="color:#7D38ED;font-weight:600;text-decoration:none">Google Play</a></p></div>
 <p style="margin-top:24px;font-size:.8rem;color:#94A3B8">Need a hand? <a href="mailto:contact@s2agloballlc.com" style="color:#64748B;text-decoration:none">contact@s2agloballlc.com</a></p>
 </body></html>`;
 }
