@@ -214,7 +214,7 @@ export async function handleAuthorizeDecision(deps: OAuthDeps, req: Request, res
     if (Date.now() / 1000 - v.authTimeSec > MAX_AUTH_AGE_SEC) throw new Error("stale sign-in");
     uid = v.uid;
   } catch {
-    res.status(401).type("html").send(errorPage("Your sign-in couldn't be verified. Go back and sign in again."));
+    res.status(401).type("html").send(errorPage("Your sign-in couldn't be verified or has expired."));
     return;
   }
   const code = await issueCode(deps.db, {
