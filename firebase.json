@@ -26,7 +26,16 @@
     {
       "target": "mcp",
       "public": "mcp-hosting",
-      "ignore": ["firebase.json", "**/.*"],
+      "ignore": ["firebase.json", "**/.DS_Store"],
+      "headers": [
+        {
+          "source": "/.well-known/muse-challenge/**",
+          "headers": [
+            { "key": "Content-Type", "value": "text/plain; charset=utf-8" },
+            { "key": "Cache-Control", "value": "no-store" }
+          ]
+        }
+      ],
       "rewrites": [
         {
           "source": "**",
