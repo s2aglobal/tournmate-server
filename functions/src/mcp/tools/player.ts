@@ -1,3 +1,4 @@
+import { GET_STARTED_MESSAGE } from "../links";
 import { DocumentData, Timestamp } from "firebase-admin/firestore";
 import { FEEDBACK_TAGS } from "../../callables/feedback";
 import { playerById, playerForUid, sameId } from "../../services/identity";
@@ -14,7 +15,7 @@ import {
 
 async function me(ctx: ToolContext) {
   const p = await playerForUid(ctx.db, ctx.uid);
-  if (!p) throw new ToolError("NO_PROFILE", "Finish setting up your TournMate profile in the app first.");
+  if (!p) throw new ToolError("NO_PROFILE", GET_STARTED_MESSAGE);
   return p;
 }
 
@@ -160,7 +161,7 @@ export async function updatePreferredSport(ctx: ToolContext, a: { sport: string;
   return withIdempotency(ctx, "update_preferred_sport", a.idempotency_key, async () => {
     return ctx.db.runTransaction(async (tx) => {
       const p = await playerForUid(ctx.db, ctx.uid, tx);
-      if (!p) throw new ToolError("NO_PROFILE", "Finish setting up your TournMate profile in the app first.");
+      if (!p) throw new ToolError("NO_PROFILE", GET_STARTED_MESSAGE);
       const from = parseSportType(p.data.preferredSport ?? "badminton");
       if (from === target) return { status: "unchanged", preferredSport: target };
       const pin = ratingsToPin(p.data.elo, p.data.eloRatings, from, target);

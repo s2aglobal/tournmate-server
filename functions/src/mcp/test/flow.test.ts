@@ -192,6 +192,20 @@ test("authorize rejects unknown redirect URIs without redirecting", async () => 
   assert.equal(r.status, 400);
 });
 
+test("a sign-in with no TournMate profile is not connected and is sent to finish sign-up", async () => {
+  const challenge = createHash("sha256").update(randomBytes(32).toString("base64url")).digest("base64url");
+  const dec = await form("/authorize/decision", {
+    response_type: "code", client_id: clientId, redirect_uri: REDIRECT, state: "s1", code_challenge: challenge,
+    code_challenge_method: "S256", scope: "profile:read", resource: `${base}/mcp`, id_token: "uid-with-no-player", decision: "allow",
+  });
+  assert.equal(dec.status, 200, "no redirect, so no auth code is issued");
+  const html = await dec.text();
+  assert.match(html, /One more step/);
+  assert.match(html, /www\.tournmate\.com\/login\?mcp_return=/);
+  const codes = await db.collection("mcpAuthCodes").where("uid", "==", "uid-with-no-player").get();
+  assert.equal(codes.size, 0);
+});
+
 test("read-only connection only sees read tools and can't write", async () => {
   const t = await connect("profile:read openplay:read");
   const c = await mcp(t.access_token);

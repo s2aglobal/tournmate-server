@@ -15,7 +15,8 @@ import { clientIp } from "../rateLimit";
 import { MCP_CALLABLES } from "../callables";
 import { authorizationServerMetadata, protectedResourceMetadata } from "../oauth";
 import { ugc, decodeCursor, encodeCursor, distanceKm, when } from "../tools/common";
-import { loginPage, esc } from "../loginPage";
+import { loginPage, esc, needsProfilePage } from "../loginPage";
+import { websiteHandoffUrl, GET_STARTED_MESSAGE, APP_STORE_URL, PLAY_STORE_URL } from "../links";
 import { EDIT_LOCKED_FIELDS, editChanges, editPayload, notifyCounts, zoneForEdit } from "../tools/openPlay";
 import { TOOLS } from "../mcpServer";
 import { TOURNAMENT_EDITABLE, TOURNAMENT_SERVER_FIELDS, tournamentEditChanges, tournamentEditValues } from "../tools/tournaments";
@@ -127,6 +128,7 @@ test("login page escapes the client name and sets a nonce CSP", () => {
     scopes: ["profile:read"],
     params: { state: "\"><img src=x>" },
     firebase: { apiKey: "placeholder", authDomain: "example.invalid", projectId: "demo" },
+    authorizeUrl: "https://mcp.tournmate.com/authorize?client_id=c&state=s",
   });
   assert.ok(!html.includes("<script>alert(1)</script>"));
   assert.ok(html.includes(esc("<script>alert(1)</script>")));
@@ -225,6 +227,7 @@ test("consent page: unknown clients get a warning and the redirect host in bold;
     scopes: ["profile:read"],
     params: { redirect_uri: "https://evil.example/oauth/cb" },
     firebase: { apiKey: "placeholder", authDomain: "example.invalid", projectId: "demo" },
+    authorizeUrl: "https://mcp.tournmate.com/authorize?client_id=c&state=s",
   }).html;
   assert.match(fake, /hasn't verified this app/);
   assert.match(fake, /<strong>evil\.example<\/strong>/);
@@ -234,6 +237,7 @@ test("consent page: unknown clients get a warning and the redirect host in bold;
     scopes: ["profile:read"],
     params: { redirect_uri: "https://agent.meta.ai/api/hatch/oauth/callback" },
     firebase: { apiKey: "placeholder", authDomain: "example.invalid", projectId: "demo" },
+    authorizeUrl: "https://mcp.tournmate.com/authorize?client_id=c&state=s",
   }).html;
   assert.match(muse, /Verified app/);
   assert.match(muse, /<strong>agent\.meta\.ai<\/strong>/);
@@ -396,4 +400,31 @@ test("tournament edit values: real zone, deadline before start, validation", () 
   assert.ok(ok.registrationDeadline instanceof Timestamp);
   const changes = tournamentEditChanges(t, { title: "Winter Cup", ...u });
   assert.deepEqual(changes.map((c) => c.field), ["date", "timeZone"]);
+});
+
+test("new users: sign-up link hands off to tournmate.com and comes back; Apple button present", () => {
+  const authz = "https://mcp.tournmate.com/authorize?client_id=c&state=a%26b";
+  const html = loginPage({
+    client: identifyClient("Muse", "https://agent.meta.ai/api/hatch/oauth/callback"),
+    scopes: ["profile:read"],
+    params: { redirect_uri: "https://agent.meta.ai/api/hatch/oauth/callback" },
+    firebase: { apiKey: "placeholder", authDomain: "example.invalid", projectId: "demo" },
+    authorizeUrl: authz,
+    accountReady: true,
+  }).html;
+  const signup = new URL(websiteHandoffUrl(authz, "signup"));
+  assert.equal(signup.origin + signup.pathname, "https://www.tournmate.com/login");
+  assert.equal(signup.searchParams.get("mode"), "signup");
+  assert.equal(signup.searchParams.get("mcp_return"), authz);
+  assert.ok(html.includes(esc(signup.toString())));
+  assert.match(html, /id="appleBtn"/);
+  assert.match(html, /apple\.com/);
+  assert.match(html, /account is ready/);
+  assert.ok(html.includes(APP_STORE_URL) && html.includes(PLAY_STORE_URL));
+  const page = needsProfilePage(authz);
+  assert.match(page, /no TournMate profile/);
+  assert.match(page, /Nothing has been connected/);
+  assert.ok(page.includes(esc(websiteHandoffUrl(authz, "login"))));
+  assert.ok(!page.includes("mode=signup"));
+  assert.ok(GET_STARTED_MESSAGE.includes(APP_STORE_URL) && GET_STARTED_MESSAGE.includes(PLAY_STORE_URL));
 });
