@@ -436,11 +436,11 @@ test("new users: sign-up link hands off to tournmate.com and comes back; Apple b
 });
 
 test("sign-up hand-off goes to the website of the same Firebase project", () => {
-  assert.equal(websiteUrlFor("tournmate-dev"), "https://dev.tournmate.com");
+  assert.equal(websiteUrlFor("tournmate-dev"), "https://tournmate-dev.web.app");
   assert.equal(websiteUrlFor("tournmate-prod"), "https://www.tournmate.com");
   const authz = "https://tournmate-mcp-dev.web.app/authorize?client_id=c";
-  assert.ok(websiteHandoffUrl(websiteUrlFor("tournmate-dev"), authz, "signup").startsWith("https://dev.tournmate.com/login?"));
-  assert.ok(getStartedMessage(websiteUrlFor("tournmate-dev")).includes("https://dev.tournmate.com/login"));
+  assert.ok(websiteHandoffUrl(websiteUrlFor("tournmate-dev"), authz, "signup").startsWith("https://tournmate-dev.web.app/login?"));
+  assert.ok(getStartedMessage(websiteUrlFor("tournmate-dev")).includes("https://tournmate-dev.web.app/login"));
 });
 
 test("connect page keeps the account-ready note on the Allow screen and can sign out first", () => {

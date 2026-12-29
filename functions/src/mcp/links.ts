@@ -8,7 +8,7 @@ export const PLAY_STORE_URL = "https://play.google.com/store/apps/details?id=com
  * (a dev connect page must never send people to create prod accounts).
  */
 export function websiteUrlFor(projectId: string): string {
-  return projectId === "tournmate-dev" ? "https://dev.tournmate.com" : "https://www.tournmate.com";
+  return projectId === "tournmate-dev" ? "https://tournmate-dev.web.app" : "https://www.tournmate.com";
 }
 
 export function websiteLoginUrl(websiteUrl: string): string {
