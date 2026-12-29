@@ -11,6 +11,14 @@
           "tournmate-mcp-dev"
         ]
       }
+    },
+    "tournmate-prod": {
+      "hosting": {
+        "mcp": [
+          "tournmate-mcp"
+        ]
+      }
     }
-  }
+  },
+  "etags": {}
 }
