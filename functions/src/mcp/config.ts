@@ -124,6 +124,8 @@ export function parseScopes(raw: unknown): Scope[] {
   return [...out];
 }
 
-export const ACCESS_TOKEN_TTL_SECONDS = 15 * 60;
+// Muse's connector platform requires access tokens that last at least an hour.
+// Revocation is still immediate: every request re-checks the grant in Firestore.
+export const ACCESS_TOKEN_TTL_SECONDS = 60 * 60;
 export const REFRESH_TOKEN_TTL_DAYS = 30;
 export const AUTH_CODE_TTL_SECONDS = 120;

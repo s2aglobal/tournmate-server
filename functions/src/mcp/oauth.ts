@@ -284,7 +284,7 @@ export async function handleToken(deps: OAuthDeps, req: Request, res: Response):
   return oauthError(res, 400, "unsupported_grant_type", "Use authorization_code or refresh_token.");
 }
 
-/** RFC 7009. Only refresh tokens are revocable here; access tokens expire within 15 minutes. */
+/** RFC 7009. Only refresh tokens are revocable here; access tokens expire within 1 hour and every request re-checks the grant. */
 export async function handleRevoke(deps: OAuthDeps, req: Request, res: Response): Promise<void> {
   const token = field(req, "token");
   if (token) await revokeByRefreshToken(deps.db, token);

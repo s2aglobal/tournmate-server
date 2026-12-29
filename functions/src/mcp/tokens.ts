@@ -32,7 +32,7 @@ function key(cfg: McpConfig): Uint8Array {
 }
 
 /**
- * Access tokens: HS256 JWT, 15 minutes, audience = this MCP server's resource URL,
+ * Access tokens: HS256 JWT, 1 hour, audience = this MCP server's resource URL,
  * subject = Firebase uid. The same service issues and verifies them, so a shared
  * HMAC secret (Secret Manager) is enough and no JWKS is published.
  */
