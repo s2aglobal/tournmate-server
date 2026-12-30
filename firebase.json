@@ -22,6 +22,31 @@
       ]
     }
   ],
+  "hosting": [
+    {
+      "target": "mcp",
+      "public": "mcp-hosting",
+      "ignore": ["firebase.json", "**/.DS_Store"],
+      "headers": [
+        {
+          "source": "/.well-known/muse-challenge/**",
+          "headers": [
+            { "key": "Content-Type", "value": "text/plain; charset=utf-8" },
+            { "key": "Cache-Control", "value": "no-store" }
+          ]
+        }
+      ],
+      "rewrites": [
+        {
+          "source": "**",
+          "function": {
+            "functionId": "tournmateMcp",
+            "region": "us-central1"
+          }
+        }
+      ]
+    }
+  ],
   "emulators": {
     "auth": {
       "port": 9099

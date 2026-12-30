@@ -55,7 +55,7 @@ export function createMcpApp(deps: AppDeps) {
     const oauth: OAuthDeps = { db: deps.db, cfg, verifyIdToken: deps.verifyIdToken, userStillValid: deps.userStillValid };
     const path = (req.path || "/").replace(/\/+$/, "") || "/";
     res.set("X-Content-Type-Options", "nosniff");
-    const ip = clientIp(req.headers as Record<string, unknown>, req.ip);
+    const ip = clientIp(req.headers as Record<string, unknown>, req.ip, cfg.trustedProxyHops);
 
     try {
       if (path !== "/authorize" && path !== "/authorize/decision") cors(res);
@@ -69,7 +69,7 @@ export function createMcpApp(deps: AppDeps) {
         return;
       }
       if ((path === "/.well-known/oauth-protected-resource" || path === "/.well-known/oauth-protected-resource/mcp") && req.method === "GET") {
-        res.set("Cache-Control", "public, max-age=3600");
+        res.set("Cache-Control", "private, max-age=3600"); // private: never cached at the Hosting CDN edge, so a URL change takes effect at once
         res.status(200).json(protectedResourceMetadata(cfg));
         return;
       }
@@ -77,7 +77,7 @@ export function createMcpApp(deps: AppDeps) {
       // cloudfunctions.net/<fn> URL), MCP clients fall back to "<issuer>/.well-known/openid-configuration".
       if ((path === "/.well-known/oauth-authorization-server" || path === "/.well-known/oauth-authorization-server/mcp" ||
         path === "/.well-known/openid-configuration") && req.method === "GET") {
-        res.set("Cache-Control", "public, max-age=3600");
+        res.set("Cache-Control", "private, max-age=3600"); // private: never cached at the Hosting CDN edge, so a URL change takes effect at once
         res.status(200).json(authorizationServerMetadata(cfg));
         return;
       }

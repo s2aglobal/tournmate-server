@@ -40,7 +40,11 @@ export async function hit(db: Firestore, key: string, max: number, windowSec: nu
  * Google's front end (Cloud Run / Cloud Functions v2) APPENDS the address it actually saw, so only the
  * right-most entry can be trusted. The left-most is client-controlled and must never be used.
  * `trustedProxyHops`: extra proxies of ours in front of Cloud Run that also append (e.g. 1 for an
- * external HTTPS load balancer on a custom domain); 0 for the default run.app / cloudfunctions.net URL.
+ * external HTTPS load balancer or Firebase Hosting); 0 for the default run.app / cloudfunctions.net URL.
+ * Set per environment with MCP_TRUSTED_PROXY_HOPS.
+ * If X-Forwarded-For has fewer entries than expected (hops=1 but only one entry), `pick` is undefined and we
+ * fall back to req.ip, which is likely Google's front end, so such callers share one bucket. Not expected
+ * through Hosting (it always appends), but it fails toward stricter limiting, never toward a forged IP.
  */
 export function clientIp(headers: Record<string, unknown>, fallback?: string, trustedProxyHops = 0): string {
   const raw = headers["x-forwarded-for"];

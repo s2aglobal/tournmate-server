@@ -1,4 +1,5 @@
 import { defineSecret, defineString } from "firebase-functions/params";
+import { websiteUrlFor } from "./links";
 
 /*
  * MCP server configuration.
@@ -32,6 +33,16 @@ export const MCP_FIREBASE_AUTH_DOMAIN = defineString("MCP_FIREBASE_AUTH_DOMAIN",
   description: "Firebase auth domain for the sign-in page",
 });
 
+/**
+ * How many proxies of ours sit in front of Cloud Run and append to X-Forwarded-For.
+ * 0 when clients call the run.app URL directly; 1 when the public URL is served through
+ * Firebase Hosting (it appends its own address). Used only for per-IP rate limits.
+ */
+export const MCP_TRUSTED_PROXY_HOPS = defineString("MCP_TRUSTED_PROXY_HOPS", {
+  description: "Proxies in front of Cloud Run that append to X-Forwarded-For (0 direct, 1 via Firebase Hosting)",
+  default: "0",
+});
+
 export interface McpConfig {
   publicUrl: string;
   resourceUrl: string;
@@ -40,6 +51,9 @@ export interface McpConfig {
   firebaseWebApiKey: string;
   firebaseAuthDomain: string;
   projectId: string;
+  trustedProxyHops: number;
+  /** TournMate website for this project (sign-up hand-off), derived from projectId. */
+  websiteUrl: string;
 }
 
 let override: Partial<McpConfig> | null = null;
@@ -51,6 +65,12 @@ export function setConfigForTests(c: Partial<McpConfig> | null): void {
 
 function stripSlash(s: string): string {
   return s.replace(/\/+$/, "");
+}
+
+/** 0..2, anything else -> 0. */
+export function parseHops(raw: string): number {
+  const n = Number.parseInt(String(raw).trim(), 10);
+  return Number.isInteger(n) && n >= 0 && n <= 2 ? n : 0;
 }
 
 export function getConfig(): McpConfig {
@@ -70,7 +90,10 @@ export function getConfig(): McpConfig {
     firebaseWebApiKey: override?.firebaseWebApiKey ?? read(() => MCP_FIREBASE_WEB_API_KEY.value(), ""),
     firebaseAuthDomain: override?.firebaseAuthDomain ?? read(() => MCP_FIREBASE_AUTH_DOMAIN.value(), ""),
     projectId: override?.projectId ?? process.env.GCLOUD_PROJECT ?? process.env.GOOGLE_CLOUD_PROJECT ?? "",
+    trustedProxyHops: override?.trustedProxyHops ?? parseHops(read(() => MCP_TRUSTED_PROXY_HOPS.value(), "0")),
+    websiteUrl: "",
   };
+  cfg.websiteUrl = stripSlash(override?.websiteUrl ?? websiteUrlFor(cfg.projectId));
   if (!cfg.publicUrl.startsWith("https://") && !/^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?/.test(cfg.publicUrl)) {
     throw new Error("MCP_PUBLIC_URL must be an https:// origin (http://localhost allowed for local testing).");
   }
@@ -106,6 +129,8 @@ export function parseScopes(raw: unknown): Scope[] {
   return [...out];
 }
 
-export const ACCESS_TOKEN_TTL_SECONDS = 15 * 60;
+// Muse's connector platform requires access tokens that last at least an hour.
+// Revocation is still immediate: every request re-checks the grant in Firestore.
+export const ACCESS_TOKEN_TTL_SECONDS = 60 * 60;
 export const REFRESH_TOKEN_TTL_DAYS = 30;
 export const AUTH_CODE_TTL_SECONDS = 120;

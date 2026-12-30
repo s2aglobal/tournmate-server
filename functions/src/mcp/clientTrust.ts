@@ -12,6 +12,8 @@
  */
 export const VERIFIED_CLIENT_HOSTS: Record<string, string> = {
   "agent.meta.ai": "Muse (Meta)",
+  // Meta's Muse Connector Platform (developer portal + reviewer test sign-ins).
+  "platform.muse.ai": "Muse (Meta)",
   "chatgpt.com": "ChatGPT (OpenAI)",
   "chat.openai.com": "ChatGPT (OpenAI)",
   "claude.ai": "Claude (Anthropic)",

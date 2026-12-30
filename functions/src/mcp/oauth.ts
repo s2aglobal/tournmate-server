@@ -8,7 +8,8 @@ import {
 } from "./store";
 import { identifyClient, safeClientName } from "./clientTrust";
 import { pkceMatches, signAccessToken } from "./tokens";
-import { errorPage, loginPage } from "./loginPage";
+import { errorPage, loginPage, needsProfilePage } from "./loginPage";
+import { playerForUid } from "../services/identity";
 
 /** Verifies a Firebase ID token (checkRevoked) and returns the uid. Injected so tests can stub it. */
 export type IdTokenVerifier = (idToken: string) => Promise<{ uid: string; authTimeSec: number }>;
@@ -150,6 +151,17 @@ async function checkAuthz(deps: OAuthDeps, src: Record<string, unknown>): Promis
   };
 }
 
+/** GET /authorize address for these params (the page people come back to from tournmate.com). */
+function authorizeUrlFor(cfg: McpConfig, p: AuthzParams): string {
+  const u = new URL(cfg.publicUrl + "/authorize");
+  const q: Record<string, string> = {
+    response_type: "code", client_id: p.clientId, redirect_uri: p.redirectUri, state: p.state,
+    code_challenge: p.codeChallenge, code_challenge_method: "S256", scope: p.scopes.join(" "), resource: p.resource,
+  };
+  for (const [k, v] of Object.entries(q)) if (v) u.searchParams.set(k, v);
+  return u.toString();
+}
+
 function redirectWith(res: Response, uri: string, params: Record<string, string>): void {
   const u = new URL(uri);
   for (const [k, v] of Object.entries(params)) if (v) u.searchParams.set(k, v);
@@ -181,6 +193,10 @@ export async function handleAuthorizeGet(deps: OAuthDeps, req: Request, res: Res
       resource: p.resource,
     },
     firebase: { apiKey: deps.cfg.firebaseWebApiKey, authDomain: deps.cfg.firebaseAuthDomain, projectId: deps.cfg.projectId },
+    authorizeUrl: authorizeUrlFor(deps.cfg, p),
+    websiteUrl: deps.cfg.websiteUrl,
+    accountReady: (req.query as Record<string, unknown>).account_ready === "1",
+    switchAccount: (req.query as Record<string, unknown>).switch_account === "1",
   });
   noStore(res);
   res.set("Content-Security-Policy", csp);
@@ -214,7 +230,14 @@ export async function handleAuthorizeDecision(deps: OAuthDeps, req: Request, res
     if (Date.now() / 1000 - v.authTimeSec > MAX_AUTH_AGE_SEC) throw new Error("stale sign-in");
     uid = v.uid;
   } catch {
-    res.status(401).type("html").send(errorPage("Your sign-in couldn't be verified. Go back and sign in again."));
+    res.status(401).type("html").send(errorPage("Your sign-in couldn't be verified or has expired."));
+    return;
+  }
+  // No TournMate profile yet (e.g. first-time Google/Apple sign-in): connect nothing and send
+  // them to finish sign-up on tournmate.com, which includes the 13+ date-of-birth check.
+  if (!(await playerForUid(deps.db, uid))) {
+    noStore(res);
+    res.status(200).type("html").send(needsProfilePage(deps.cfg.websiteUrl, authorizeUrlFor(deps.cfg, p)));
     return;
   }
   const code = await issueCode(deps.db, {
@@ -284,7 +307,7 @@ export async function handleToken(deps: OAuthDeps, req: Request, res: Response):
   return oauthError(res, 400, "unsupported_grant_type", "Use authorization_code or refresh_token.");
 }
 
-/** RFC 7009. Only refresh tokens are revocable here; access tokens expire within 15 minutes. */
+/** RFC 7009. Only refresh tokens are revocable here; access tokens expire within 1 hour and every request re-checks the grant. */
 export async function handleRevoke(deps: OAuthDeps, req: Request, res: Response): Promise<void> {
   const token = field(req, "token");
   if (token) await revokeByRefreshToken(deps.db, token);
