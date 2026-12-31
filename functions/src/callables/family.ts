@@ -1,10 +1,11 @@
 import { leaveKidSessions } from "./openPlay";
-import { removeKidEntries } from "../services/accountCleanup";
 import { onCall } from "firebase-functions/v2/https";
-import { DocumentData, FieldValue, Timestamp, getFirestore } from "firebase-admin/firestore";
+import { DocumentData, FieldValue, Firestore, Timestamp, getFirestore } from "firebase-admin/firestore";
 import { fail } from "./errors";
 import { CALLABLE_OPTS, Data, dataOf, requirePlayer, requireString, requireUid } from "./shared";
-import { CATALOG_SPORT_IDS } from "../config/sportsCatalog";
+import { DEFAULT_SPORTS_CONFIG, SPORTS_CONFIG_COLLECTION, SPORTS_CONFIG_DOC_ID } from "../config/sportsCatalog";
+import { removeKidEntries, tournamentOpen } from "../services/accountCleanup";
+import { SESSION_COLLECTIONS } from "../services/openPlay";
 import { countRate } from "../services/privateSessions";
 import { deleteCoachDataFor } from "../services/coachNotes";
 import { canonicalPlayerId } from "../services/identity";
@@ -29,17 +30,60 @@ const DAY_MS = 24 * 3600_000;
 const GENDERS = ["male", "female"];
 const MAX_SPORTS = 10;
 
-function readSports(raw: unknown): string[] {
+/**
+ * Sports kids can have: the live list in `config/sports` (default
+ * pickleball, badminton, tennis). Sports live only on newer app versions
+ * (`liveMinAppVersion`) and "Soon" sports are not offered to kids.
+ */
+export async function kidSports(db: Firestore): Promise<string[]> {
+  const snap = await db.collection(SPORTS_CONFIG_COLLECTION).doc(SPORTS_CONFIG_DOC_ID).get();
+  const live = snap.get("live");
+  const list = Array.isArray(live) ? live.filter((s): s is string => typeof s === "string") : [];
+  return list.length > 0 ? list : [...DEFAULT_SPORTS_CONFIG.live];
+}
+
+function readSports(raw: unknown, allowed: readonly string[]): string[] {
   if (!Array.isArray(raw) || raw.length === 0 || raw.length > MAX_SPORTS) {
     fail("invalid-argument", "INVALID_ARGUMENT", "Pick at least one sport.");
   }
   const sports = [...new Set(raw as unknown[])];
   for (const s of sports) {
-    if (typeof s !== "string" || !(CATALOG_SPORT_IDS as readonly string[]).includes(s)) {
-      fail("invalid-argument", "INVALID_ARGUMENT", "Unknown sport.");
+    if (typeof s !== "string" || !allowed.includes(s)) {
+      fail("invalid-argument", "INVALID_ARGUMENT", "Pick pickleball, tennis or badminton. Other sports are coming soon.");
     }
   }
   return sports as string[];
+}
+
+/**
+ * AGE_LOCKED: a kid's birth year can't change while they're in something
+ * age-limited — an entry in a tournament that hasn't been drawn or started
+ * (kids enter junior age groups only), or an upcoming active Kids & juniors
+ * session (attending or waitlisted). Leave those first.
+ */
+async function requireNoAgeLimitedEntries(db: Firestore, kidId: string): Promise<void> {
+  const locked = () => fail("failed-precondition", "AGE_LOCKED",
+    "Birth year can't change while this child is entered in a junior event or a Kids & juniors session. Withdraw first, then change it.");
+  const open = new Map<string, boolean>();
+  for (const field of ["playerId", "partnerId"]) {
+    const regs = await db.collection("registrations").where(field, "==", kidId).get();
+    for (const doc of regs.docs) {
+      const tid = doc.get("tournamentId");
+      if (typeof tid === "string" && tid && (await tournamentOpen(db, tid, open))) locked();
+    }
+  }
+  const now = Date.now();
+  for (const collection of SESSION_COLLECTIONS) {
+    for (const field of ["attendeeIds", "waitlistIds"]) {
+      const snap = await db.collection(collection).where(field, "array-contains", kidId).get();
+      for (const doc of snap.docs) {
+        const date = doc.get("date");
+        if (!(date instanceof Timestamp) || date.toMillis() < now) continue;
+        if ((doc.get("status") ?? "active") !== "active") continue;
+        if (doc.get("audience") === "kids") locked();
+      }
+    }
+  }
 }
 
 function readLevel(raw: unknown): KidLevel {
@@ -91,8 +135,8 @@ export const addKid = onCall(CALLABLE_OPTS, async (req) => {
   const nickname = cleanName(d.nickname, "nickname", NICKNAME_MAX);
   const me = await requirePlayer(db, uid);
   const lastInitial = d.lastInitial === undefined ? cleanInitial(initialFrom(me.data.name)) : cleanInitial(d.lastInitial);
-  const birthYear = checkBirthYear(d.birthYear);
-  const sports = readSports(d.sports);
+  const birthYear = checkBirthYear(d.birthYear, new Date(), d.timeZone);
+  const sports = readSports(d.sports, await kidSports(db));
   const level = readLevel(d.level);
   const genderRaw = readGender(d.genderRaw);
   const avatarId = readAvatar(d.avatarId);
@@ -149,9 +193,9 @@ export const updateKid = onCall(CALLABLE_OPTS, async (req) => {
   const stubUpdate: DocumentData = {};
   if (d.nickname !== undefined) famUpdate.nickname = cleanName(d.nickname, "nickname", NICKNAME_MAX);
   if (d.lastInitial !== undefined) famUpdate.lastInitial = cleanInitial(d.lastInitial);
-  if (d.birthYear !== undefined) famUpdate.birthYear = checkBirthYear(d.birthYear);
+  if (d.birthYear !== undefined) famUpdate.birthYear = checkBirthYear(d.birthYear, new Date(), d.timeZone);
   if (d.sports !== undefined) {
-    famUpdate.sports = readSports(d.sports);
+    famUpdate.sports = readSports(d.sports, await kidSports(db));
     stubUpdate.preferredSport = (famUpdate.sports as string[])[0];
   }
   if (d.level !== undefined) famUpdate.level = readLevel(d.level);
@@ -163,10 +207,13 @@ export const updateKid = onCall(CALLABLE_OPTS, async (req) => {
   if (d.avatarId !== undefined) stubUpdate.avatarId = famUpdate.avatarId = readAvatar(d.avatarId);
   if (Object.keys(famUpdate).length === 0) fail("invalid-argument", "INVALID_ARGUMENT", "Nothing to change.");
 
+  if (famUpdate.birthYear !== undefined) {
+    const current = await requireOwnKid(db, uid, kidId);
+    if (current.data.birthYear !== famUpdate.birthYear) await requireNoAgeLimitedEntries(db, current.id);
+  }
+
   await db.runTransaction(async (tx) => {
     const kid = await requireOwnKid(db, uid, kidId, tx);
-    // Phase 1 has no age-limited kid entries yet (join / register for kids
-    // come next); AGE_LOCKED is enforced there once they exist.
     if (famUpdate.nickname !== undefined || famUpdate.lastInitial !== undefined) {
       stubUpdate.name = displayName(
         (famUpdate.nickname as string | undefined) ?? kid.data.nickname,

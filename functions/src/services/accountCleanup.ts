@@ -81,7 +81,7 @@ export async function removeKidEntries(db: Firestore, kidId: string): Promise<nu
   return n;
 }
 
-async function tournamentOpen(db: Firestore, tournamentId: string, cache: Map<string, boolean>): Promise<boolean> {
+export async function tournamentOpen(db: Firestore, tournamentId: string, cache: Map<string, boolean>): Promise<boolean> {
   if (cache.has(tournamentId)) return cache.get(tournamentId)!;
   let open = false;
   for (const id of idVariants(tournamentId)) {

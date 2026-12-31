@@ -513,7 +513,7 @@ export const joinSession = onCall(CALLABLE_OPTS, async (req) => {
     const snap = await tx.get(ref);
     if (!snap.exists) fail("not-found", "NOT_FOUND", "This session no longer exists.");
     const s = snap.data()!;
-    const { me, people } = await resolveJoinPeople(db, uid, d.forPlayerIds, tx);
+    const { me, people } = await resolveJoinPeople(db, uid, d.forPlayerIds, tx, d.timeZone);
     if (isPrivate) {
       const inIds = [...idsOf(s.attendeeIds), ...idsOf(s.waitlistIds)];
       const allIn = people.every((p) => inIds.some((id) => sameId(id, p.player.id)));

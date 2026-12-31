@@ -201,7 +201,7 @@ export const sendCoachNote = onCall(CALLABLE_OPTS, async (req) => {
     tx.set(noteRef, { text, coachName: name, sport: link.sport, linkCode: code, status: "pending", createdAt: now });
     const sent = (link.notesSent ?? 0) + 1;
     tx.update(linkRef, { notesSent: sent, lastNoteAt: now, ...(link.coachName ? {} : { coachName }) });
-    return { kidId: link.kidId as string, name, notesLeft: MAX_NOTES - sent };
+    return { kidId: link.kidId as string, name, notesLeft: MAX_NOTES - sent, sport: typeof link.sport === "string" ? link.sport : "" };
   });
 
   const stub = await db.collection("players").doc(out.kidId).get();
@@ -209,6 +209,8 @@ export const sendCoachNote = onCall(CALLABLE_OPTS, async (req) => {
     const first = String(stub.get("name") ?? "").split(" ")[0] || "your kid";
     await notifyPlayer(db, stub.data() as PlayerDoc, {
       type: "coach_note", title: `${out.name} sent a note`, body: `Review it before it shows on ${first}'s page.`,
+      // The apps open the kid's progress page on this sport (they fall back to the kid's first sport).
+      ...(out.sport ? { data: { sport: out.sport } } : {}),
     }, out.kidId);
   }
   return { notesLeft: out.notesLeft };

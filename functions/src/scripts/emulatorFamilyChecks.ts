@@ -128,6 +128,8 @@ async function main(): Promise<void> {
   await bad("age 3 refused", family.addKid, U(1), { ...maya, birthYear: YEAR - 3 }, "KID_AGE_RANGE");
   await bad("age 18 refused", family.addKid, U(1), { ...maya, birthYear: YEAR - 18 }, "KID_AGE_RANGE");
   await bad("unknown sport", family.addKid, U(1), { ...maya, sports: ["quidditch"] }, "INVALID_ARGUMENT");
+  await bad("coming-soon sport refused for kids", family.addKid, U(1), { ...maya, sports: ["padel"] }, "INVALID_ARGUMENT");
+  await bad("cricket refused for kids", family.addKid, U(1), { ...maya, sports: ["tennis", "cricket"] }, "INVALID_ARGUMENT");
   await bad("no sports", family.addKid, U(1), { ...maya, sports: [] }, "INVALID_ARGUMENT");
   await bad("unknown level", family.addKid, U(1), { ...maya, level: "pro" }, "INVALID_ARGUMENT");
 
@@ -187,6 +189,13 @@ async function main(): Promise<void> {
   check("accountUidFor a junior is the parent", (await svc.accountUidFor(db, stub2, mayaId)) === U(1));
   check("accountUidFor an adult is their uid", (await svc.accountUidFor(db, await get(db, "players", P(2)), P(2))) === U(2));
   check("age this year", svc.ageThisYear(YEAR - 10) === 10);
+  // "This year" follows the caller's time zone (apps send it); UTC if missing or unknown.
+  const nyeCst = new Date("2027-01-01T02:00:00Z"); // 8 PM Dec 31 in Chicago, already 2027 in UTC
+  check("yearIn: Chicago on New Year's Eve evening is still the old year", svc.yearIn("America/Chicago", nyeCst) === 2026);
+  check("yearIn: no time zone falls back to UTC", svc.yearIn(undefined, nyeCst) === 2027);
+  check("yearIn: unknown time zone falls back to UTC", svc.yearIn("Mars/Base", nyeCst) === 2027);
+  check("checkBirthYear: 17 this year in the caller's zone is allowed", svc.checkBirthYear(2009, nyeCst, "America/Chicago") === 2009);
+  check("checkBirthYear: same birth year is 18 in UTC", await threw(async () => svc.checkBirthYear(2009, nyeCst), "KID_AGE_RANGE"));
 
   // ── ratePlayer refuses juniors ──
   await bad("can't review a junior", ratings.ratePlayer, U(2), { playerId: mayaId, stars: 5 }, "RATING_NOT_ALLOWED");

@@ -3,7 +3,7 @@ import { DocumentData, Firestore, Timestamp, Transaction } from "firebase-admin/
 import { fail } from "../callables/errors";
 import { PlayerRef, canonicalPlayerId, playerById, playerForUid, sameId } from "./identity";
 import { dobFor } from "./playerPrivate";
-import { deleteProgressFor } from "./familyProgress";
+import { deleteProgressFor, validTimeZone } from "./familyProgress";
 
 /*
  * My Family (tournmate-docs/designs/family/family-design.md §8, adjusted by
@@ -80,6 +80,17 @@ export function ageThisYear(birthYear: number, year = new Date().getUTCFullYear(
   return year - birthYear;
 }
 
+/**
+ * The current calendar year in the caller's IANA `timeZone` (the apps send
+ * it), so the server and the apps agree on "this year" around New Year.
+ * Missing or unknown time zone → UTC.
+ */
+export function yearIn(timeZone: unknown, now = new Date()): number {
+  if (!validTimeZone(timeZone)) return now.getUTCFullYear();
+  const y = Number(new Intl.DateTimeFormat("en-US", { timeZone, year: "numeric" }).format(now));
+  return Number.isInteger(y) ? y : now.getUTCFullYear();
+}
+
 /** Whole years between `birth` and `on`. */
 export function ageOn(birth: Date, on = new Date()): number {
   let age = on.getUTCFullYear() - birth.getUTCFullYear();
@@ -121,11 +132,12 @@ export function cleanInitial(raw: unknown): string {
   return s.toLocaleUpperCase();
 }
 
-export function checkBirthYear(raw: unknown, now = new Date()): number {
+/** `timeZone`: the caller's IANA zone, so "this year" matches the app (UTC if missing). */
+export function checkBirthYear(raw: unknown, now = new Date(), timeZone?: unknown): number {
   if (typeof raw !== "number" || !Number.isInteger(raw)) {
     fail("invalid-argument", "INVALID_ARGUMENT", "Pick a birth year.");
   }
-  const age = ageThisYear(raw, now.getUTCFullYear());
+  const age = ageThisYear(raw, yearIn(timeZone, now));
   if (age < KID_MIN_AGE || age > KID_MAX_AGE) {
     fail("invalid-argument", "KID_AGE_RANGE", `Family profiles are for kids aged ${KID_MIN_AGE} to ${KID_MAX_AGE}.`);
   }

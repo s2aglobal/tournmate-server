@@ -179,6 +179,7 @@ async function main(): Promise<void> {
   const push = (await inbox(db, U(1))).filter((n) => n.type === "coach_note");
   check("Priya told \"Maya: Coach Ravi sent a note\"", push.length === 1 && push[0].title === "Maya: Coach Ravi sent a note" &&
     push[0].forPlayerId === maya.toUpperCase(), JSON.stringify(push.map((n) => n.title)));
+  check("coach-note push carries the link's sport", push[0]?.sport === "badminton", String(push[0]?.sport));
   check("Sam not told", (await inbox(db, U(2))).every((n) => n.type !== "coach_note"));
 
   await bad("30 s spacing", coach.sendCoachNote, null, { code, coachName: "Coach Ravi", text: "One more thing" }, "RATE_LIMITED", freshIp());

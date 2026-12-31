@@ -1,7 +1,7 @@
 import { DocumentData, Firestore, Transaction } from "firebase-admin/firestore";
 import { fail } from "../callables/errors";
 import { PlayerRef, canonicalPlayerId, sameId } from "./identity";
-import { FAMILY_MEMBERS, KID_MAX_AGE, KID_MIN_AGE, actingPlayer, ageThisYear, requireAdult, requireFamilyEnabled } from "./family";
+import { FAMILY_MEMBERS, KID_MAX_AGE, KID_MIN_AGE, actingPlayer, ageThisYear, requireAdult, requireFamilyEnabled, yearIn } from "./family";
 
 /*
  * My Family, slice 3: session audiences and "Who's playing?"
@@ -117,15 +117,18 @@ export interface JoinPerson {
   player: PlayerRef;
   isKid: boolean;
   birthYear?: number;
+  /** "This year" in the caller's time zone, for the kids' age check (set by resolveJoinPeople). */
+  ageYear?: number;
 }
 
 /**
  * Resolves `forPlayerIds` (the caller and/or kids they manage) in list order,
  * dropping duplicates. Absent → just the caller (old apps). Kids need the
- * family feature on.
+ * family feature on. `timeZone`: the caller's IANA zone (apps send it), so
+ * kids' ages match what the app shows around New Year; UTC if missing.
  */
 export async function resolveJoinPeople(
-  db: Firestore, uid: string, forPlayerIds: unknown, tx: Transaction,
+  db: Firestore, uid: string, forPlayerIds: unknown, tx: Transaction, timeZone?: unknown,
 ): Promise<{ me: PlayerRef; people: JoinPerson[] }> {
   if (forPlayerIds === undefined || forPlayerIds === null) {
     const { me } = await actingPlayer(db, uid, null, tx);
@@ -146,7 +149,7 @@ export async function resolveJoinPeople(
   for (const id of ids) {
     const a = await actingPlayer(db, uid, id, tx);
     me = a.me;
-    people.push({ player: a.player, isKid: a.isKid, birthYear: a.birthYear });
+    people.push({ player: a.player, isKid: a.isKid, birthYear: a.birthYear, ageYear: yearIn(timeZone) });
   }
   if (people.some((p) => p.isKid)) await requireFamilyEnabled(db, uid, tx);
   return { me: me!, people };
@@ -161,7 +164,6 @@ export async function checkAudience(
   db: Firestore, s: DocumentData, me: PlayerRef, people: JoinPerson[], familyAdultIn: boolean, tx: Transaction,
 ): Promise<void> {
   const audience = audienceOf(s);
-  const year = new Date().getUTCFullYear();
   const adultSelected = people.some((p) => !p.isKid);
   for (const p of people) {
     const name = p.player.data.name || "This player";
@@ -182,7 +184,7 @@ export async function checkAudience(
         "Kids join Family-friendly sessions together with you. Add yourself to the selection.");
     }
     if (audience === "kids") {
-      const age = p.birthYear !== undefined ? ageThisYear(p.birthYear, year) : null;
+      const age = p.birthYear !== undefined ? ageThisYear(p.birthYear, p.ageYear ?? yearIn(undefined)) : null;
       const lo = typeof s.ageMin === "number" ? s.ageMin : KID_MIN_AGE;
       const hi = typeof s.ageMax === "number" ? s.ageMax : KID_MAX_AGE;
       if (age === null || age < lo || age > hi) {

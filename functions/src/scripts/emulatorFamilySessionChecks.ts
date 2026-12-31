@@ -164,6 +164,11 @@ async function main(): Promise<void> {
   let k = await get(db, "playSessions", kidsId);
   check("kid id attends, parent uid in attendeeUids once", inList(k?.attendeeIds, mayaId) && ids(k?.attendeeUids).filter((u) => u === U(1)).length === 1);
   await ok("Sam signs up Ava too", op.joinSession, U(2), { sessionId: kidsId, forPlayerIds: [avaId] });
+  // AGE_LOCKED: no birth-year change while in an upcoming Kids & juniors session.
+  await bad("Maya's birth year locked while in a kids session", family.updateKid, U(1), { playerId: mayaId, birthYear: YEAR - 11 }, "AGE_LOCKED");
+  await ok("same birth year again is fine", family.updateKid, U(1), { playerId: mayaId, birthYear: YEAR - 10 });
+  await ok("Leo (not in age-limited sessions) can change birth year", family.updateKid, U(1), { playerId: leoId, birthYear: YEAR - 7 });
+  await ok("Leo's birth year back", family.updateKid, U(1), { playerId: leoId, birthYear: YEAR - 6 });
   await bad("kids session fields lock once a kid is in", op.updateSession, U(5), { sessionId: kidsId, venue: "Elsewhere" }, "FIELDS_LOCKED");
 
   // ── joinSession: everyone / adults ──

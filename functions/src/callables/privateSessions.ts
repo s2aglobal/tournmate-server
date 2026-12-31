@@ -174,7 +174,7 @@ export const joinByInvite = onCall(CALLABLE_OPTS, async (req) => {
     if (s.inviteCode !== code) fail("failed-precondition", "INVITE_RESET", RESET_MESSAGE);
     if (s.status === "cancelled") fail("failed-precondition", "SESSION_CLOSED", CANCELLED_MESSAGE);
     if (revoked) fail("failed-precondition", "INVITE_RESET", RESET_MESSAGE);
-    const { me, people } = await resolveJoinPeople(db, uid, dataOf(req).forPlayerIds, tx);
+    const { me, people } = await resolveJoinPeople(db, uid, dataOf(req).forPlayerIds, tx, dataOf(req).timeZone);
     const state = await tx.get(hostStateRef(db, sessionId));
     const removedIds = stringIds(state.get("removedPlayerIds"));
     if (stringIds(state.get("removedUids")).includes(uid)
