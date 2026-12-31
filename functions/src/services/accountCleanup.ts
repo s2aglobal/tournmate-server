@@ -6,6 +6,8 @@ import { cancelSessionFor, leaveSessionFor } from "../callables/openPlay";
 import { deletePhotoFiles } from "./profilePhotos";
 import { PLAYER_PRIVATE } from "./playerPrivate";
 import { deleteMcpDataForUser } from "../mcp/accountData";
+import { deleteBillingDataForUser } from "./billing";
+import { deleteHandoffsForUser } from "./webHandoff";
 
 /*
  * Removes what a deleted account leaves behind (deleteAccount callable and
@@ -21,6 +23,8 @@ import { deleteMcpDataForUser } from "../mcp/accountData";
  *    device token)
  *  - Muse / MCP connections and data: grants (refresh tokens), auth codes,
  *    audit log, idempotency results, drafts (mcp/accountData.ts)
+ *  - billing: entitlements + Stripe customer link; Stripe subscriptions are
+ *    cancelled by the onBillingCleanupQueued trigger (services/billing.ts)
  * Past sessions, drawn tournaments, matches and ratings stay as history.
  */
 
@@ -34,6 +38,7 @@ export interface CleanupSummary {
   photosDeleted: number;
   privateDeleted: number;
   mcpDeleted: number;
+  billingDeleted: number;
 }
 
 function idVariants(id: string): string[] {
@@ -64,7 +69,7 @@ export async function cleanupAccount(db: Firestore, uid: string): Promise<Cleanu
   const summary: CleanupSummary = {
     playerDeleted: false, sessionsLeft: 0, sessionsCancelled: 0,
     registrationsDeleted: 0, partnerCleared: 0, notificationsDeleted: 0, photosDeleted: 0,
-    privateDeleted: 0, mcpDeleted: 0,
+    privateDeleted: 0, mcpDeleted: 0, billingDeleted: 0,
   };
   const me = await playerForUid(db, uid);
 
@@ -162,6 +167,13 @@ export async function cleanupAccount(db: Firestore, uid: string): Promise<Cleanu
     summary.mcpDeleted = await deleteMcpDataForUser(db, uid);
   } catch (err) {
     logger.error(`cleanupAccount ${uid}: mcp data`, err);
+  }
+  // Billing: never let it block deleting the account.
+  try {
+    summary.billingDeleted = await deleteBillingDataForUser(db, uid);
+    summary.billingDeleted += await deleteHandoffsForUser(db, uid);
+  } catch (err) {
+    logger.error(`cleanupAccount ${uid}: billing data`, err);
   }
   logger.info(`cleanupAccount ${uid}`, summary);
   return summary;

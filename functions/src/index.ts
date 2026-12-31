@@ -41,6 +41,9 @@ export {
   setLineup, startScoring, setToss, startInnings, recordBall, undoBall, setRevisedTarget, endInnings, abandonMatch,
   finishLiveMatch, stopLiveScoring,
 } from "./callables/cricketLive";
+export { createCheckoutSession, createBillingPortalSession, syncMyEntitlements } from "./callables/billing";
+export { createWebHandoff, redeemWebHandoff } from "./callables/webHandoff";
+export { stripeWebhook, onBillingCleanupQueued } from "./triggers/stripeWebhook";
 export { startRacketScoring, recordPoint, undoPoint, setServer, finishRacketMatch } from "./callables/racketLive";
 
 // ─── Scheduled Jobs ─────────────────────────────────────
