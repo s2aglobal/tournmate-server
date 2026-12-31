@@ -6,6 +6,7 @@ import { CALLABLE_OPTS, Data, dataOf, requirePlayer, requireString, requireUid }
 import { DEFAULT_SPORTS_CONFIG, SPORTS_CONFIG_COLLECTION, SPORTS_CONFIG_DOC_ID } from "../config/sportsCatalog";
 import { removeKidEntries, tournamentOpen } from "../services/accountCleanup";
 import { SESSION_COLLECTIONS } from "../services/openPlay";
+import { loadFamilySports } from "../config/familySports";
 import { countRate } from "../services/privateSessions";
 import { deleteCoachDataFor } from "../services/coachNotes";
 import { canonicalPlayerId } from "../services/identity";
@@ -31,15 +32,21 @@ const GENDERS = ["male", "female"];
 const MAX_SPORTS = 10;
 
 /**
- * Sports kids can have: the live list in `config/sports` (default
- * pickleball, badminton, tennis). Sports live only on newer app versions
- * (`liveMinAppVersion`) and "Soon" sports are not offered to kids.
+ * Sports kids can have: live in `config/sports` (default pickleball,
+ * badminton, tennis) AND with a family sport pack in `config/familySports`.
+ * A sport that is live but has no pack (cricket, incl. while it's gated by
+ * `liveMinAppVersion`) isn't offered to kids until someone adds a pack.
+ * "Soon" sports aren't live, so they're out too.
  */
 export async function kidSports(db: Firestore): Promise<string[]> {
-  const snap = await db.collection(SPORTS_CONFIG_COLLECTION).doc(SPORTS_CONFIG_DOC_ID).get();
+  const [snap, packs] = await Promise.all([
+    db.collection(SPORTS_CONFIG_COLLECTION).doc(SPORTS_CONFIG_DOC_ID).get(),
+    loadFamilySports(db),
+  ]);
   const live = snap.get("live");
-  const list = Array.isArray(live) ? live.filter((s): s is string => typeof s === "string") : [];
-  return list.length > 0 ? list : [...DEFAULT_SPORTS_CONFIG.live];
+  const raw = Array.isArray(live) ? live.filter((s): s is string => typeof s === "string") : [];
+  const liveList = raw.length > 0 ? raw : [...DEFAULT_SPORTS_CONFIG.live];
+  return liveList.filter((s) => s !== "generic" && Object.prototype.hasOwnProperty.call(packs.sports, s));
 }
 
 function readSports(raw: unknown, allowed: readonly string[]): string[] {

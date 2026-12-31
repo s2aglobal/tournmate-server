@@ -130,6 +130,17 @@ async function main(): Promise<void> {
   await bad("unknown sport", family.addKid, U(1), { ...maya, sports: ["quidditch"] }, "INVALID_ARGUMENT");
   await bad("coming-soon sport refused for kids", family.addKid, U(1), { ...maya, sports: ["padel"] }, "INVALID_ARGUMENT");
   await bad("cricket refused for kids", family.addKid, U(1), { ...maya, sports: ["tennis", "cricket"] }, "INVALID_ARGUMENT");
+  // Cricket live (gated for older apps, as on dev) but with no family pack: still refused.
+  await db.collection("config").doc("sports").set({
+    live: ["pickleball", "badminton", "tennis", "cricket"],
+    liveMinAppVersion: { cricket: { ios: "1.8", android: "1.1" } },
+  });
+  await bad("gated-live cricket (no pack) refused for kids", family.addKid, U(1), { ...maya, sports: ["cricket"] }, "INVALID_ARGUMENT");
+  await bad("tennis + gated-live cricket refused", family.addKid, U(1), { ...maya, sports: ["tennis", "cricket"] }, "INVALID_ARGUMENT");
+  // A live sport is offered only once it's live: tennis off the live list is refused.
+  await db.collection("config").doc("sports").set({ live: ["pickleball", "badminton"] });
+  await bad("packed sport that isn't live refused", family.addKid, U(1), { ...maya, sports: ["tennis"] }, "INVALID_ARGUMENT");
+  await db.collection("config").doc("sports").delete();
   await bad("no sports", family.addKid, U(1), { ...maya, sports: [] }, "INVALID_ARGUMENT");
   await bad("unknown level", family.addKid, U(1), { ...maya, level: "pro" }, "INVALID_ARGUMENT");
 
