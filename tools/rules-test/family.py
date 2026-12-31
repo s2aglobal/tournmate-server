@@ -56,8 +56,9 @@ expect(set_doc(f"familyMembers/NEW", "parent", {**fam}), 403, "parent can't crea
 expect(merge(f"familyMembers/{KID}", "parent", {"birthYear": 2010}), 403, "parent can't edit directly")
 expect(delete(f"familyMembers/{KID}", "parent"), 403, "parent can't delete directly")
 
-# Junior stubs: public read, no client writes (no firebaseUid to match)
-expect(get(f"players/{KID}", None), 200, "junior stub is public like any player")
+# Junior stubs: signed-in read only (B1), no client writes (no firebaseUid to match)
+expect(get(f"players/{KID}", None), 403, "signed out can't read a junior stub")
+expect(get(f"players/{KID}", "stranger"), 200, "signed-in user reads a junior stub")
 expect(merge(f"players/{KID}", "parent", {"name": "Hacked"}), 403, "parent can't edit the stub directly")
 expect(set_doc("players/KID00000-0000-0000-0000-000000000002", "parent", {**stub, "firebaseUid": "other"}), 403,
        "can't create a stub for another uid")
@@ -92,6 +93,56 @@ expect(get("safetyReports/R1", "parent"), 403, "reporter can't read their safety
 expect(get("safetyReports/R1", None), 403, "signed out can't read a safety report")
 expect(set_doc("safetyReports/R2", "parent", {"reporterUid": "parent"}), 403, "client can't write a safety report")
 expect(set_doc("coachLinks/NEWCODE000", "parent", {"kidId": KID, "parentUid": "parent"}), 403, "parent can't create a link directly")
+
+# B1: signed-out visitors never see kids (players / playSessions / registrations / matches)
+ADULT = "ADULT000-0000-0000-0000-000000000001"
+expect(set_doc(f"players/{ADULT}", "owner", {"name": "Sam T.", "avatarId": "flame", "elo": 1200, "streak": 0, "email": ""}), 200, "seed adult player")
+for sid, aud in [("SESS-EVERYONE", None), ("SESS-ADULTS", "adults"), ("SESS-KIDS", "kids"), ("SESS-FAMILY", "family")]:
+    doc = {"hostId": "host", "venue": "Court 1", "sportType": "tennis", "attendeeIds": [KID] if aud in ("kids", "family") else [ADULT]}
+    if aud:
+        doc["audience"] = aud
+    expect(set_doc(f"playSessions/{sid}", "owner", doc), 200, f"seed session {sid}")
+expect(set_doc("registrations/REG1", "owner", {"tournamentId": "T1", "playerId": KID}), 200, "seed registration")
+expect(set_doc("matches/M1", "owner", {"tournamentId": "T1", "statusRaw": "scheduled"}), 200, "seed match")
+
+# Single-doc reads (always on, family flag or not)
+expect(get(f"players/{ADULT}", None), 200, "signed out still reads an adult player")
+expect(get("players/MISSING-PLAYER", None), 404, "signed out: missing player is not-found (apps retry lower-case id)")
+expect(get("playSessions/SESS-EVERYONE", None), 200, "signed out still reads an everyone session")
+expect(get("playSessions/SESS-ADULTS", None), 200, "signed out still reads an adults session")
+expect(get("playSessions/SESS-KIDS", None), 403, "signed out can't read a Kids & juniors session")
+expect(get("playSessions/SESS-FAMILY", None), 403, "signed out can't read a Family-friendly session")
+expect(get("playSessions/SESS-KIDS", "stranger"), 200, "signed-in user reads a Kids & juniors session")
+expect(get("playSessions/MISSING-SESSION", None), 404, "signed out: missing session is not-found")
+expect(get("registrations/REG1", None), 200, "single registration get stays public")
+expect(get("matches/M1", None), 200, "single match get stays public")
+
+# Lists while family is off (no config/app, no pilots): unchanged for guests
+expect(run_query(None, "playSessions")[0], 200, "family off: guest can list sessions")
+expect(run_query(None, "players", "name", "Sam T.")[0], 200, "family off: guest can list players")
+
+# Family live via a pilot uid: guest lists refused, signed-in lists fine
+expect(set_doc("config/app", "owner", {"family": False, "familyPilotUids": ["parent"]}), 200, "seed config/app with a pilot")
+expect(run_query(None, "players", "name", "Sam T.")[0], 403, "family live: guest can't list players")
+expect(run_query(None, "playSessions")[0], 403, "family live: guest can't list sessions")
+expect(run_query(None, "registrations", "tournamentId", "T1")[0], 403, "family live: guest can't list registrations")
+expect(run_query(None, "matches", "tournamentId", "T1")[0], 403, "family live: guest can't list matches")
+expect(run_query("stranger", "players", "playerKind", "junior")[0], 200, "family live: signed-in can list players")
+expect(run_query("stranger", "playSessions")[0], 200, "family live: signed-in can list sessions")
+expect(run_query("stranger", "registrations", "tournamentId", "T1")[0], 200, "family live: signed-in can list registrations")
+expect(run_query("stranger", "matches", "tournamentId", "T1")[0], 200, "family live: signed-in can list matches")
+expect(get(f"players/{ADULT}", None), 200, "family live: guest still reads an adult player by id")
+expect(get("playSessions/SESS-EVERYONE", None), 200, "family live: guest still reads an everyone session by id")
+
+# Family on for everyone: same
+expect(set_doc("config/app", "owner", {"family": True, "familyPilotUids": []}), 200, "config/app family on")
+expect(run_query(None, "playSessions")[0], 403, "family on: guest can't list sessions")
+expect(run_query("stranger", "playSessions")[0], 200, "family on: signed-in can list sessions")
+
+# Family off again, no pilots: guest lists work
+expect(set_doc("config/app", "owner", {"family": False, "familyPilotUids": []}), 200, "config/app family off, no pilots")
+expect(run_query(None, "playSessions")[0], 200, "family off again: guest can list sessions")
+expect(delete("config/app", "owner"), 200, "clean up config/app")
 
 print(f"\n{'FAILURES: ' + str(failures) if failures else 'All rules checks passed'} [phase {PHASE}]")
 raise SystemExit(1 if failures else 0)
