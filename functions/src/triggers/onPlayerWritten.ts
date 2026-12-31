@@ -1,6 +1,7 @@
 import { onDocumentWritten } from "firebase-functions/v2/firestore";
 import { logger } from "firebase-functions/v2";
 import { DocumentData, Firestore, getFirestore, Timestamp } from "firebase-admin/firestore";
+import { isJunior } from "../services/family";
 import { PLAYER_PRIVATE, ScrubMode, authEmailFor, hasValue, planMirror } from "../services/playerPrivate";
 
 /**
@@ -72,6 +73,8 @@ export const onPlayerWritten = onDocumentWritten(
   async (event) => {
     const before = event.data?.before;
     const after = event.data?.after;
+    // Junior stubs (My Family) hold no private fields and have no playerPrivate doc.
+    if (isJunior(after?.data()) || (!after?.exists && isJunior(before?.data()))) return;
     await mirrorPlayerWrite(
       getFirestore(),
       event.params.playerId,

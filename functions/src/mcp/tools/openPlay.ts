@@ -2,6 +2,7 @@ import { DocumentData, Timestamp } from "firebase-admin/firestore";
 import { randomUUID, createHash } from "crypto";
 import { PUBLIC_SESSIONS, capacityFor, locateSession, sessionCapacity, sessionCourts, sessionWindow } from "../../services/openPlay";
 import { displayInviteCode } from "../../services/privateSessions";
+import { audienceOf } from "../../services/familySessions";
 import { playerForUid, sameId } from "../../services/identity";
 import { parseSportType } from "../../types";
 import { DRAFTS } from "../collections";
@@ -478,7 +479,8 @@ export async function editOpenPlay(ctx: ToolContext, a: EditOpenPlayInput) {
     requireActive(s);
     const payload = editPayload(a, s);
     const changes = editChanges(s, payload);
-    const othersJoined = idsOf(s.attendeeIds).length > 1;
+    // Same rule as updateSession: the host isn't an attendee in Kids & juniors sessions.
+    const othersJoined = idsOf(s.attendeeIds).length > (audienceOf(s) === "kids" ? 0 : 1);
     const locked = othersJoined ? changes.filter((c) => EDIT_LOCKED_FIELDS.has(c.field)).map((c) => c.field) : [];
     if (locked.length > 0) {
       throw new ToolError("FIELDS_LOCKED",

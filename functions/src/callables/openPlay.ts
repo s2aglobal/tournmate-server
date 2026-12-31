@@ -18,6 +18,11 @@ import {
   displayInviteCode, hostStateRef, newInviteCode, requirePrivateSessionsEnabled, revokeInvite, stringIds, writeInvite,
 } from "../services/privateSessions";
 import { PlayerDoc, isSportType, parseSportType, sportEmoji } from "../types";
+import { actingPlayer, isJunior } from "../services/family";
+import {
+  JoinPerson, audienceOf, checkAudience, derivedAgeGroup, familyKidIds, kidParent, readAudienceFields, requireAudienceHost,
+  resolveJoinPeople,
+} from "../services/familySessions";
 
 /*
  * Open Play callables (shared spec: server-authority-spec.md → Open Play).
@@ -141,10 +146,12 @@ function isMixed(session: DocumentData): boolean {
  * fit the cap and, for mixed, their gender's slots, and have no clash.
  * Reads only (call before the transaction's writes).
  */
+export type PromotedRef = PlayerRef & { accountUid?: string };
+
 async function pickPromotions(
   db: Firestore, tx: Transaction, sessionId: string, session: DocumentData,
   attendees: string[], waitlist: string[],
-): Promise<PlayerRef[]> {
+): Promise<PromotedRef[]> {
   const { start, end } = sessionWindow(session);
   const open = (session.status ?? "active") === "active" && start.getTime() > Date.now();
   let room = sessionCapacity(session) - attendees.length;
@@ -152,16 +159,28 @@ async function pickPromotions(
   const mixed = isMixed(session);
   const perGender = sessionMixedCap(session);
   const genders = mixed ? await attendeeGenders(db, tx, attendees) : [];
-  const out: PlayerRef[] = [];
+  const audience = audienceOf(session);
+  const out: PromotedRef[] = [];
   for (const candidateId of waitlist) {
     if (room <= 0) break;
     const candidate = await playerById(db, candidateId, tx);
     if (!candidate) continue;
+    let accountUid = candidate.data.firebaseUid || undefined;
+    if (isJunior(candidate.data)) {
+      // Family-friendly: a kid moves up only once an adult of their family is in.
+      const parent = await kidParent(db, candidateId, tx);
+      if (!parent) continue;
+      accountUid = parent.uid;
+      if (audience === "family") {
+        const inNow = [...attendees, ...out.map((p) => p.id)];
+        if (!parent.playerId || !inNow.some((id) => sameId(id, parent.playerId!))) continue;
+      } else if (audience !== "kids") continue;
+    } else if (audience === "kids") continue;
     const g = genderOf(candidate.data);
     if (mixed && (!g || genders.filter((x) => x === g).length >= perGender)) continue;
     const clashes = await findClashingSessions(db, candidateId, start, end, sessionId, tx);
     if (clashes.length > 0) continue;
-    out.push({ ...candidate, id: candidateId });
+    out.push({ ...candidate, id: candidateId, accountUid });
     if (mixed) genders.push(g);
     room--;
   }
@@ -175,9 +194,17 @@ async function notifyPromoted(db: Firestore, sessionId: string, s: DocumentData,
       title: `You're in! ${sportEmoji(parseSportType(s.sportType))}`,
       body: `A spot opened up: you're now playing in ${sessionLabel(s)}.`,
       data: sessionData(sessionId, s),
-    });
+    }, p.id);
   }
 }
+
+/** attendeeUids after promotions: each promoted person's account uid (a kid's parent), once. */
+function withPromotedUids(uids: string[], promoted: PromotedRef[]): string[] {
+  const out = [...uids];
+  for (const p of promoted) if (p.accountUid && !out.includes(p.accountUid)) out.push(p.accountUid);
+  return out;
+}
+export const attendeeUidsWithPromoted = withPromotedUids;
 
 /** Shared with removeSessionPlayer (privateSessions.ts). */
 export const promoteWaitlisted = pickPromotions;
@@ -226,6 +253,12 @@ function sessionLabel(s: DocumentData): string {
  * Private sessions need `config/app.privateSessions` (PRIVATE_SESSIONS_DISABLED
  * otherwise), go to `privateSessions` with a fresh invite code, and are
  * never broadcast. Old apps never send `visibility`.
+ *
+ * My Family (family-design.md §8.4): + audience ("everyone" | "family" |
+ * "kids" | "adults"), ageMin/ageMax and parentOnSite (kids), hostLabel.
+ * Any audience but "everyone" needs the family flag and a host aged 18+.
+ * A "kids" session doesn't list the host as an attendee, and its
+ * preferredAgeGroup is derived from the age range for old apps.
  */
 export const createSession = onCall(CALLABLE_OPTS, async (req) => {
   const uid = requireUid(req);
@@ -245,6 +278,8 @@ export const createSession = onCall(CALLABLE_OPTS, async (req) => {
   }
   const isPrivate = visibility === "private";
   const inviteCode = isPrivate ? newInviteCode() : undefined;
+  const fam = readAudienceFields(d);
+  const hostPlays = fam?.audience !== "kids";
 
   let sessionId = randomUUID().toUpperCase();
   if (d.sessionId !== undefined) {
@@ -261,7 +296,8 @@ export const createSession = onCall(CALLABLE_OPTS, async (req) => {
   await db.runTransaction(async (tx) => {
     if (isPrivate) await requirePrivateSessionsEnabled(db, tx);
     const me = await requirePlayer(db, uid, tx);
-    if (f.gameType === "mixed" && !genderOf(me.data)) {
+    if (fam) await requireAudienceHost(db, uid, me, tx);
+    if (hostPlays && f.gameType === "mixed" && !genderOf(me.data)) {
       fail("failed-precondition", "GENDER_REQUIRED", "Set your gender to host a mixed session.");
     }
     // The host limit and the host's own clashes count public and private sessions together.
@@ -299,12 +335,14 @@ export const createSession = onCall(CALLABLE_OPTS, async (req) => {
       skillLevel: (f.skillLevel as string | undefined) || "allLevels",
       gameType: f.gameType,
       currency: (f.currency as string | undefined) || "USD",
-      preferredAgeGroup: (f.preferredAgeGroup as string | undefined) || "open",
+      preferredAgeGroup: fam?.audience === "kids"
+        ? derivedAgeGroup(f.sportType, fam.ageMax!)
+        : (f.preferredAgeGroup as string | undefined) || "open",
       sportType: f.sportType,
       status: "active",
       hostId: uid,
-      attendeeIds: [me.id],
-      attendeeUids: [uid],
+      attendeeIds: hostPlays ? [me.id] : [],
+      attendeeUids: hostPlays ? [uid] : [],
       waitlistIds: [],
       courts,
       maxPlayers: capacityFor(f.gameType, courts),
@@ -312,6 +350,13 @@ export const createSession = onCall(CALLABLE_OPTS, async (req) => {
     };
     for (const key of ["venueLatitude", "venueLongitude", "countryCode", "postalCode", "costPerPerson", "notes", "timeZone"]) {
       if (f[key] !== undefined && f[key] !== null && f[key] !== "") doc[key] = f[key];
+    }
+    if (fam) {
+      doc.audience = fam.audience;
+      if (fam.ageMin !== undefined) doc.ageMin = fam.ageMin;
+      if (fam.ageMax !== undefined) doc.ageMax = fam.ageMax;
+      if (fam.parentOnSite !== undefined) doc.parentOnSite = fam.parentOnSite;
+      if (fam.hostLabel) doc.hostLabel = fam.hostLabel;
     }
     if (isPrivate) {
       doc.visibility = "private";
@@ -372,11 +417,12 @@ export const updateSession = onCall(CALLABLE_OPTS, async (req) => {
     }
     // Legacy docs (no courts) count as 1 court, so an app echoing 1 changes nothing.
     const courtsChanged = courtsIn !== undefined && courtsIn !== (sessionCourts(s) ?? DEFAULT_COURTS);
-    if (Object.keys(changes).length === 0 && !courtsChanged) return { promoted: [] as PlayerRef[], session: s };
+    if (Object.keys(changes).length === 0 && !courtsChanged) return { promoted: [] as PromotedRef[], session: s };
     validateSessionValues(changes);
 
     const attendees = idsOf(s.attendeeIds);
-    if (attendees.length > 1) {
+    // The host is an attendee except in Kids & juniors sessions.
+    if (attendees.length > (audienceOf(s) === "kids" ? 0 : 1)) {
       const locked = Object.keys(changes).filter((k) => LOCKED_FIELDS.has(k));
       if (locked.length > 0) {
         fail("failed-precondition", "FIELDS_LOCKED",
@@ -389,7 +435,7 @@ export const updateSession = onCall(CALLABLE_OPTS, async (req) => {
       update[key] = value === null ? FieldValue.delete()
         : value instanceof Date ? Timestamp.fromDate(value) : value;
     }
-    let promoted: PlayerRef[] = [];
+    let promoted: PromotedRef[] = [];
     if (courtsChanged || changes.gameType !== undefined) {
       if (courtsChanged && sessionWindow(s).start.getTime() <= Date.now()) {
         fail("failed-precondition", "SESSION_CLOSED", "This session has already started, so the courts can't change.");
@@ -412,7 +458,7 @@ export const updateSession = onCall(CALLABLE_OPTS, async (req) => {
       promoted = await pickPromotions(db, tx, sessionId, next, attendees, idsOf(s.waitlistIds));
     }
     if (changes.gameType !== undefined) {
-      if (changes.gameType === "mixed") {
+      if (changes.gameType === "mixed" && audienceOf(s) !== "kids") {
         const me = await requirePlayer(db, uid, tx);
         if (!genderOf(me.data)) fail("failed-precondition", "GENDER_REQUIRED", "Set your gender to host a mixed session.");
       }
@@ -430,9 +476,7 @@ export const updateSession = onCall(CALLABLE_OPTS, async (req) => {
     if (promoted.length > 0) {
       const ids = new Set(promoted.map((p) => p.id));
       update.attendeeIds = [...attendees, ...promoted.map((p) => p.id)];
-      const uids = idsOf(s.attendeeUids);
-      for (const p of promoted) if (p.data.firebaseUid && !uids.includes(p.data.firebaseUid)) uids.push(p.data.firebaseUid);
-      update.attendeeUids = uids;
+      update.attendeeUids = withPromotedUids(idsOf(s.attendeeUids), promoted);
       update.waitlistIds = idsOf(s.waitlistIds).filter((id) => !ids.has(id));
     }
     update.updatedAt = FieldValue.serverTimestamp();
@@ -448,48 +492,77 @@ export const updateSession = onCall(CALLABLE_OPTS, async (req) => {
 // ─── joinSession ────────────────────────────────────────
 
 /**
- * joinSession({ sessionId }) -> { status: "joined" | "waitlisted" }
+ * joinSession({ sessionId, forPlayerIds? }) -> { status, results }
  * A private session needs an in-app invite (invitedUids); otherwise
  * NOT_INVITED. Invite links go through joinByInvite.
+ *
+ * My Family "Who's playing?": `forPlayerIds` lists the caller and/or kids
+ * they manage (NOT_YOUR_KID otherwise). Audience rules (KIDS_SESSION,
+ * KIDS_NOT_ALLOWED, NEEDS_FAMILY_ADULT, AGE_OUT_OF_RANGE, ADULTS_ONLY,
+ * ADULT_REQUIRED) fail the whole call. Then each person is added in order
+ * (adults first): joined, or waitlisted when full. `results` has one entry
+ * per person; `status` is the first person's (what old apps read).
  */
 export const joinSession = onCall(CALLABLE_OPTS, async (req) => {
   const uid = requireUid(req);
   const db = getFirestore();
-  const { id: sessionId, ref, isPrivate } = await locateSession(db, requireString(dataOf(req), "sessionId", 64));
+  const d = dataOf(req);
+  const { id: sessionId, ref, isPrivate } = await locateSession(db, requireString(d, "sessionId", 64));
 
   const result = await db.runTransaction(async (tx) => {
     const snap = await tx.get(ref);
     if (!snap.exists) fail("not-found", "NOT_FOUND", "This session no longer exists.");
     const s = snap.data()!;
-    const me = await requirePlayer(db, uid, tx);
+    const { me, people } = await resolveJoinPeople(db, uid, d.forPlayerIds, tx, d.timeZone);
     if (isPrivate) {
-      const already = idsOf(s.attendeeIds).some((id) => sameId(id, me.id)) || idsOf(s.waitlistIds).some((id) => sameId(id, me.id));
-      if (!already && !stringIds(s.invitedUids).includes(uid)) {
+      const inIds = [...idsOf(s.attendeeIds), ...idsOf(s.waitlistIds)];
+      const allIn = people.every((p) => inIds.some((id) => sameId(id, p.player.id)));
+      if (!allIn && !stringIds(s.invitedUids).includes(uid) && !stringIds(s.memberUids).includes(uid)) {
         fail("permission-denied", "NOT_INVITED", "This is a private session. Ask the host for the invite link.");
       }
     }
-    return joinInTx(db, tx, ref, sessionId, s, me, uid);
+    return joinPeopleInTx(db, tx, ref, sessionId, s, me, people, uid);
   });
-  if (isPrivate && result.added) await notifyHostOfJoin(db, sessionId, result.session, result.me, result.status);
-  return { status: result.status };
+  if (isPrivate) await notifyHostOfJoins(db, sessionId, result.session, result.results);
+  return joinResponse(result.results);
 });
 
-/**
- * Adds `me` to a session's attendees, or its waitlist when full (mixed:
- * their gender's slots). All Open Play checks apply. Private sessions also
- * get `memberUids` (so the joiner can read the doc) and lose the invite.
- * Shared by joinSession and joinByInvite. `added` is false when the player
- * was already in.
- */
-export async function joinInTx(
-  db: Firestore, tx: Transaction, ref: DocumentReference, sessionId: string, s: DocumentData, me: PlayerRef, uid: string,
-): Promise<{ status: "joined" | "waitlisted"; added: boolean; session: DocumentData; me: PlayerRef }> {
-  {
-    const attendees = idsOf(s.attendeeIds);
-    const waitlist = idsOf(s.waitlistIds);
-    if (attendees.some((id) => sameId(id, me.id))) return { status: "joined", added: false, session: s, me };
-    if (waitlist.some((id) => sameId(id, me.id))) return { status: "waitlisted", added: false, session: s, me };
+export interface JoinResult {
+  playerId: string;
+  status: "joined" | "waitlisted";
+  added: boolean;
+  player: PlayerRef;
+}
 
+/** { status, results } for the apps; `status` is the first person's. */
+export function joinResponse(results: JoinResult[]): { status: "joined" | "waitlisted"; results: Array<{ playerId: string; status: string }> } {
+  return {
+    status: results[0].status,
+    results: results.map((r) => ({ playerId: r.playerId, status: r.status })),
+  };
+}
+
+/**
+ * Adds each person to a session's attendees, or the waitlist when full
+ * (mixed: their gender's slots), in one transaction: all reads first, one
+ * write at the end. Audience rules run first and fail the whole call. In a
+ * Family-friendly session a kid goes to the waitlist unless an adult of
+ * their family ends up attending. `attendeeUids` (and `memberUids` for
+ * private sessions) get the caller's uid, once per family. Shared by
+ * joinSession and joinByInvite. `added` is false for someone already in.
+ */
+export async function joinPeopleInTx(
+  db: Firestore, tx: Transaction, ref: DocumentReference, sessionId: string, s: DocumentData,
+  me: PlayerRef, people: JoinPerson[], uid: string,
+): Promise<{ results: JoinResult[]; session: DocumentData }> {
+  const attendees = idsOf(s.attendeeIds);
+  const waitlist = idsOf(s.waitlistIds);
+  const has = (list: string[], id: string) => list.some((x) => sameId(x, id));
+  const familyAdultIn = has(attendees, me.id) || has(waitlist, me.id);
+  const fresh = people.filter((p) => !has(attendees, p.player.id) && !has(waitlist, p.player.id));
+
+  if (fresh.length > 0) {
+    await checkAudience(db, s, me, fresh, familyAdultIn, tx);
     const { start, end } = sessionWindow(s);
     if ((s.status ?? "active") !== "active" || start.getTime() <= Date.now()) {
       fail("failed-precondition", "SESSION_CLOSED", "This session has already started or is no longer open.");
@@ -497,35 +570,68 @@ export async function joinInTx(
     if (parseSportType(s.sportType) === "cricket") {
       fail("failed-precondition", "SPORT_NOT_ALLOWED", "Open Play isn't available for cricket.");
     }
-    const mixed = isMixed(s);
-    const myGender = genderOf(me.data);
-    if (mixed && !myGender) {
-      fail("failed-precondition", "GENDER_REQUIRED", "Set your gender to join a mixed session.");
-    }
-    await failOnClash(db, tx, me.id, start, end, sessionId);
-
-    let full = attendees.length >= sessionCapacity(s);
-    if (!full && mixed) {
-      const genders = await attendeeGenders(db, tx, attendees);
-      full = genders.filter((g) => g === myGender).length >= sessionMixedCap(s);
-    }
-    const isPrivate = s.visibility === "private";
-    const privateFields: DocumentData = isPrivate ? {
-      memberUids: FieldValue.arrayUnion(uid),
-      invitedUids: FieldValue.arrayRemove(uid),
-      invitedPlayerIds: idsOf(s.invitedPlayerIds).filter((id) => !sameId(id, me.id)),
-    } : {};
-    if (full) {
-      tx.update(ref, { waitlistIds: FieldValue.arrayUnion(me.id), ...privateFields });
-      return { status: "waitlisted", added: true, session: s, me };
-    }
-    tx.update(ref, {
-      attendeeIds: FieldValue.arrayUnion(me.id),
-      attendeeUids: FieldValue.arrayUnion(uid),
-      ...privateFields,
-    });
-    return { status: "joined", added: true, session: s, me };
   }
+  const mixed = isMixed(s);
+  for (const p of fresh) {
+    if (mixed && !genderOf(p.player.data)) {
+      fail("failed-precondition", "GENDER_REQUIRED", p.isKid
+        ? `Set ${p.player.data.name || "your kid"}'s gender to join a mixed session.`
+        : "Set your gender to join a mixed session.");
+    }
+    const { start, end } = sessionWindow(s);
+    await failOnClash(db, tx, p.player.id, start, end, sessionId);
+  }
+  const genders = mixed && fresh.length > 0 ? await attendeeGenders(db, tx, attendees) : [];
+  // ── all reads done ──
+
+  const cap = sessionCapacity(s);
+  const perGender = sessionMixedCap(s);
+  const audience = audienceOf(s);
+  const ordered = [...fresh.filter((p) => !p.isKid), ...fresh.filter((p) => p.isKid)];
+  const added = new Map<string, "joined" | "waitlisted">();
+  for (const p of ordered) {
+    const g = genderOf(p.player.data);
+    let full = attendees.length >= cap || (mixed && genders.filter((x) => x === g).length >= perGender);
+    if (!full && p.isKid && audience === "family" && !has(attendees, me.id)) full = true;
+    if (full) {
+      waitlist.push(p.player.id);
+      added.set(p.player.id, "waitlisted");
+    } else {
+      attendees.push(p.player.id);
+      if (mixed) genders.push(g);
+      added.set(p.player.id, "joined");
+    }
+  }
+
+  const results: JoinResult[] = people.map((p) => {
+    const st = added.get(p.player.id);
+    if (st) return { playerId: p.player.id, status: st, added: true, player: p.player };
+    const inNow = has(idsOf(s.attendeeIds), p.player.id);
+    return { playerId: p.player.id, status: inNow ? "joined" : "waitlisted", added: false, player: p.player };
+  });
+  if (added.size === 0) return { results, session: s };
+
+  const update: DocumentData = { attendeeIds: attendees, waitlistIds: waitlist };
+  const anyJoined = [...added.values()].includes("joined");
+  if (anyJoined) update.attendeeUids = FieldValue.arrayUnion(uid);
+  if (s.visibility === "private") {
+    update.memberUids = FieldValue.arrayUnion(uid);
+    update.invitedUids = FieldValue.arrayRemove(uid);
+    update.invitedPlayerIds = idsOf(s.invitedPlayerIds).filter((id) => !people.some((p) => sameId(p.player.id, id)));
+  }
+  tx.update(ref, update);
+  return { results, session: s };
+}
+
+/**
+ * Private sessions: the host is told about joins by the callable (public
+ * sessions get this from the onSessionJoined trigger). One notification
+ * per person added.
+ */
+export async function notifyHostOfJoins(
+  db: Firestore, sessionId: string, s: DocumentData, results: JoinResult[],
+): Promise<void> {
+  for (const r of results) if (r.added) await notifyHostOfJoin(db, sessionId, s, r.player, r.status);
 }
 
 /**
@@ -551,83 +657,123 @@ export async function notifyHostOfJoin(
 // ─── leaveSession ───────────────────────────────────────
 
 /**
- * leaveSession({ sessionId }) -> { status: "left", promotedPlayerId?: string }
- * Promotes the first waitlisted player who fits (gender for mixed) and has
- * no clash, and notifies them.
+ * leaveSession({ sessionId, forPlayerId? })
+ *   -> { status: "left", promotedPlayerId?, promotedPlayerIds?, kidsRemoved? }
+ * Promotes waitlisted players who fit (gender for mixed) and have no clash,
+ * and notifies them. `forPlayerId`: a kid the caller manages leaves.
+ * In a Family-friendly session, the last adult of a family leaving also
+ * takes that family's kids off (`kidsRemoved`); the apps confirm first.
  */
 export const leaveSession = onCall(CALLABLE_OPTS, async (req) => {
   const uid = requireUid(req);
   const db = getFirestore();
-  const sessionId = requireString(dataOf(req), "sessionId", 64);
-  return leaveSessionFor(db, sessionId, uid);
+  const d = dataOf(req);
+  const sessionId = requireString(d, "sessionId", 64);
+  const forPlayerId = d.forPlayerId === undefined || d.forPlayerId === null ? undefined : requireString(d, "forPlayerId", 64);
+  return leaveSessionFor(db, sessionId, uid, forPlayerId);
 });
 
 /**
- * Takes the caller (auth `uid`) off a session's attendees or waitlist,
- * promotes the first waitlisted player who fits, and notifies them. Shared
- * by leaveSession and deleteAccount.
+ * Takes the caller (auth `uid`), or a kid they manage, off a session's
+ * attendees or waitlist, promotes waitlisted players who fit, and notifies
+ * them. Shared by leaveSession, deleteAccount and removeKid.
  */
 export async function leaveSessionFor(
-  db: Firestore, rawSessionId: string, uid: string,
-): Promise<{ status: "left"; promotedPlayerId?: string }> {
+  db: Firestore, rawSessionId: string, uid: string, forPlayerId?: string,
+): Promise<{ status: "left"; promotedPlayerId?: string; promotedPlayerIds?: string[]; kidsRemoved?: string[] }> {
   const { id: sessionId, ref, isPrivate } = await locateSession(db, rawSessionId);
   const result = await db.runTransaction(async (tx) => {
     const snap = await tx.get(ref);
     if (!snap.exists) fail("not-found", "NOT_FOUND", "This session no longer exists.");
     const s = snap.data()!;
-    const me = await requirePlayer(db, uid, tx);
-    if (s.hostId === uid) {
+    const acting = await actingPlayer(db, uid, forPlayerId, tx);
+    const target = acting.player;
+    if (!acting.isKid && s.hostId === uid) {
       fail("failed-precondition", "INVALID_ARGUMENT", "You're hosting this session. Cancel it instead of leaving.");
     }
     const attendees = idsOf(s.attendeeIds);
     const waitlist = idsOf(s.waitlistIds);
-
-    const onWaitlist = waitlist.filter((id) => sameId(id, me.id));
-    const attending = attendees.filter((id) => sameId(id, me.id));
-    if (onWaitlist.length === 0 && attending.length === 0) {
-      fail("failed-precondition", "NOT_PARTICIPANT", "You're not in this session.");
+    const has = (list: string[], id: string) => list.some((x) => sameId(x, id));
+    if (!has(attendees, target.id) && !has(waitlist, target.id)) {
+      fail("failed-precondition", "NOT_PARTICIPANT", acting.isKid ? "They're not in this session." : "You're not in this session.");
     }
-    const memberUpdate: DocumentData = isPrivate ? { memberUids: FieldValue.arrayRemove(uid) } : {};
-    if (attending.length === 0) {
-      tx.update(ref, { waitlistIds: FieldValue.arrayRemove(...onWaitlist), ...memberUpdate });
-      return { status: "left" as const, session: s, promoted: null as PlayerRef | null, me };
+    const kids = await familyKidIds(db, uid, tx);
+    const leaving = new Set<string>([target.id]);
+    // Family-friendly: no adult of the family left → the family's kids go too.
+    if (!acting.isKid && audienceOf(s) === "family") {
+      for (const id of [...attendees, ...waitlist]) if (kids.has(id.toUpperCase())) leaving.add(id.toUpperCase());
     }
+    const isLeaving = (id: string) => leaving.has(id.toUpperCase());
+    const kidsRemoved = [...leaving].filter((id) => id !== target.id);
+    const remaining = attendees.filter((id) => !isLeaving(id));
+    const remainingWaitlist = waitlist.filter((id) => !isLeaving(id));
+    const openedSpots = attendees.length - remaining.length;
+    const promoted = openedSpots > 0
+      ? (await pickPromotions(db, tx, sessionId, s, remaining, remainingWaitlist)).slice(0, openedSpots)
+      : [];
+    // ── all reads done ──
 
-    const remaining = attendees.filter((id) => !sameId(id, me.id));
-    const remainingWaitlist = waitlist.filter((id) => !sameId(id, me.id));
-    // One spot opened, so at most one promotion.
-    const promoted: PlayerRef | null = (await pickPromotions(db, tx, sessionId, s, remaining, remainingWaitlist))[0] ?? null;
-
-    const uids = idsOf(s.attendeeUids).filter((u) => u !== uid);
-    if (promoted?.data.firebaseUid && !uids.includes(promoted.data.firebaseUid)) uids.push(promoted.data.firebaseUid);
+    // The family's uid stays while anyone of the family still attends / is in.
+    const familyIn = (list: string[]) => list.some((id) => sameId(id, acting.me.id) || kids.has(id.toUpperCase()));
+    let uids = idsOf(s.attendeeUids);
+    if (!familyIn(remaining)) uids = uids.filter((u) => u !== uid);
+    uids = withPromotedUids(uids, promoted);
+    const promotedIds = new Set(promoted.map((p) => p.id));
     const update: DocumentData = {
-      attendeeIds: promoted ? [...remaining, promoted.id] : remaining,
+      attendeeIds: [...remaining, ...promoted.map((p) => p.id)],
       attendeeUids: uids,
-      ...memberUpdate,
+      waitlistIds: remainingWaitlist.filter((id) => !promotedIds.has(id)),
     };
-    if (promoted) {
-      update.waitlistIds = remainingWaitlist.filter((id) => id !== promoted!.id);
-    } else if (onWaitlist.length > 0) {
-      update.waitlistIds = remainingWaitlist;
-    }
+    if (isPrivate && !familyIn([...remaining, ...remainingWaitlist])) update.memberUids = FieldValue.arrayRemove(uid);
     tx.update(ref, update);
-    return { status: "left" as const, session: s, promoted, me };
+    return { session: s, promoted, target, kidsRemoved };
   });
 
-  if (result.promoted) await notifyPromoted(db, sessionId, result.session, [result.promoted]);
-  if (isPrivate && result.session.hostId) {
+  if (result.promoted.length > 0) await notifyPromoted(db, sessionId, result.session, result.promoted);
+  if (isPrivate && result.session.hostId && result.session.hostId !== uid) {
     const host = await playerForUid(db, result.session.hostId);
     await notifyPlayer(db, host?.data, {
       type: "session_left",
       title: "Player Left",
-      body: `${result.me.data.name || "A player"} left "${result.session.title || "Open Play"}"`,
+      body: `${result.target.data.name || "A player"} left "${result.session.title || "Open Play"}"`,
       data: sessionData(sessionId, result.session),
     });
   }
-  return result.promoted
-    ? { status: result.status, promotedPlayerId: result.promoted.id }
-    : { status: result.status };
+  const out: { status: "left"; promotedPlayerId?: string; promotedPlayerIds?: string[]; kidsRemoved?: string[] } = { status: "left" };
+  if (result.promoted.length > 0) {
+    out.promotedPlayerId = result.promoted[0].id;
+    out.promotedPlayerIds = result.promoted.map((p) => p.id);
+  }
+  if (result.kidsRemoved.length > 0) out.kidsRemoved = result.kidsRemoved;
+  return out;
 }
+
+/**
+ * removeKid / deleteAccount: takes a kid off every upcoming session they
+ * attend or wait for. Never throws.
+ */
+export async function leaveKidSessions(db: Firestore, kidId: string, parentUid: string): Promise<number> {
+  let left = 0;
+  const now = Timestamp.now();
+  for (const collection of SESSION_COLLECTIONS) {
+    for (const field of ["attendeeIds", "waitlistIds"]) {
+      const snap = await db.collection(collection).where(field, "array-contains", kidId).get();
+      for (const doc of snap.docs) {
+        const date = doc.get("date");
+        if (!(date instanceof Timestamp) || date.toMillis() < now.toMillis()) continue;
+        if ((doc.get("status") ?? "active") !== "active") continue;
+        try {
+          await leaveSessionFor(db, doc.id, parentUid, kidId);
+          left++;
+        } catch {
+          // Already gone (attendee + waitlist query overlap) or session changed: fine.
+        }
+      }
+    }
+  }
+  return left;
+}
+
 
 // ─── cancelSession ──────────────────────────────────────
 
@@ -676,7 +822,7 @@ export async function cancelSessionFor(db: Firestore, rawSessionId: string, uid:
         title: "Session Cancelled",
         body: `${sessionLabel(s)} was cancelled by the host.`,
         data: sessionData(sessionId, s),
-      });
+      }, p?.id);
     }
   }
   return { status: "cancelled" };

@@ -1,3 +1,5 @@
+import { isJunior } from "../services/family";
+import { notifyPlayer as notifyAccount } from "../services/notifyPlayer";
 import { onDocumentUpdated } from "firebase-functions/v2/firestore";
 import { logger } from "firebase-functions/v2";
 import { getFirestore, FieldValue, Firestore, Timestamp, DocumentData, DocumentSnapshot } from "firebase-admin/firestore";
@@ -403,6 +405,16 @@ export async function notifySessionFinished(db: Firestore, sessionId: string, af
     const attendee = await playerById(db, attendeeId);
     const playerData = attendee?.data;
     if (!attendee || !playerData) continue;
+    if (isJunior(playerData)) {
+      // My Family: the parent hears it, with a nudge to log the practice.
+      await notifyAccount(db, playerData, {
+        type: "session_finished",
+        title: "Session Complete! 🏁",
+        body: `"${sessionTitle}" has ended. Log it in We played today!`,
+        data: { sessionId, ...extra },
+      }, attendee.id);
+      continue;
+    }
     const playerUid = playerData.firebaseUid;
     // Don't notify the host who finished it
     if (!autoClosed && playerUid === hostId) continue;

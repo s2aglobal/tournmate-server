@@ -10,7 +10,9 @@ import {
   minimumTeams,
   usesRandomPairing,
 } from "../services/draw/actions";
-import { notifyUids } from "../services/draw/notify";
+import { DrawNotice, notifyUids } from "../services/draw/notify";
+import { isJunior } from "../services/family";
+import { notifyPlayer } from "../services/notifyPlayer";
 import { Entry, loadDrawState, registrationDeadline, tournamentInfo } from "../services/draw/tournament";
 
 /** Only deadlines this recent are drawn automatically (older ones are the organizer's call). */
@@ -27,11 +29,27 @@ function sameInstant(a: Timestamp | undefined, b: Date): boolean {
   return a instanceof Timestamp && a.toMillis() === b.getTime();
 }
 
-/** Auth uids of everyone on these entries. */
-function uidsOf(entries: Entry[]): string[] {
-  return entries.flatMap((e) => [e.player, e.partner, ...e.roster])
-    .map((p) => p?.firebaseUid)
-    .filter((u): u is string => typeof u === "string" && u.length > 0);
+/**
+ * Notifies everyone on these entries. Adults get one notice per account;
+ * a junior goes through notifyPlayer so the parent sees "Maya: …" and the
+ * push carries forPlayerId (one notice per kid, even for a parent with two).
+ */
+export async function notifyEntries(db: Firestore, entries: Entry[], notice: DrawNotice): Promise<void> {
+  const uids: string[] = [];
+  const kids = new Set<string>();
+  for (const p of entries.flatMap((e) => [e.player, e.partner, ...e.roster])) {
+    if (!p) continue;
+    if (isJunior(p) && !p.firebaseUid) {
+      if (p.id && !kids.has(p.id)) {
+        kids.add(p.id);
+        await notifyPlayer(db, p, { type: notice.type, title: notice.title, body: notice.body,
+          data: { tournamentId: notice.tournamentId } }, p.id);
+      }
+    } else if (typeof p.firebaseUid === "string" && p.firebaseUid && !uids.includes(p.firebaseUid)) {
+      uids.push(p.firebaseUid);
+    }
+  }
+  await notifyUids(db, uids, notice);
 }
 
 /**
@@ -153,7 +171,7 @@ export async function autoDrawTournament(db: Firestore, tournamentId: string): P
       type: "draw_generated", tournamentId: tid, title: "The draw is out 🎉",
       body: `Registration for ${title} has closed and the draw was generated with ${teams} entries.`,
     });
-    await notifyUids(db, uidsOf(state.formedTeams), {
+    await notifyEntries(db, state.formedTeams, {
       type: "draw_generated", tournamentId: tid, title: "The draw is out 🎉",
       body: `The draw for ${title} is out. Check your first match!`,
     });
@@ -161,7 +179,7 @@ export async function autoDrawTournament(db: Firestore, tournamentId: string): P
 
   // 3. Players still without a partner.
   if (unpaired.length > 0) {
-    await notifyUids(db, uidsOf(unpaired), {
+    await notifyEntries(db, unpaired, {
       type: "pairing_unmatched", tournamentId: tid, title: "No partner found",
       body: `We couldn't find you a partner for ${title}, so you aren't in the draw. Contact the organizer.`,
     });

@@ -2,10 +2,15 @@ import { Firestore, FieldValue, Timestamp, DocumentData } from "firebase-admin/f
 import { logger } from "firebase-functions/v2";
 import { playerForUid } from "./identity";
 import { SESSION_COLLECTIONS, sessionWindow } from "./openPlay";
-import { cancelSessionFor, leaveSessionFor } from "../callables/openPlay";
+import { cancelSessionFor, leaveKidSessions, leaveSessionFor } from "../callables/openPlay";
 import { deletePhotoFiles } from "./profilePhotos";
 import { PLAYER_PRIVATE } from "./playerPrivate";
 import { deleteMcpDataForUser } from "../mcp/accountData";
+import { FAMILY_MEMBERS, removeKidData } from "./family";
+import { deleteCoachDataFor } from "./coachNotes";
+import { forgetSafetyReporter } from "./safetyReports";
+import { deleteProgressFor } from "./familyProgress";
+import { syncRegistrationMemberUids } from "./memberUids";
 
 /*
  * Removes what a deleted account leaves behind (deleteAccount callable and
@@ -15,6 +20,8 @@ import { deleteMcpDataForUser } from "../mcp/accountData";
  *    promoted and told)
  *  - tournaments not started and not drawn: solo registrations (and any
  *    team-entry lock) are deleted; as someone's partner they are taken off
+ *  - kid profiles the account manages (My Family): stub + family doc,
+ *    and every activity log / progress doc the account owns
  *  - inbox notifications
  *  - profile photo files (`profilePhotos/{uid}/`)
  *  - the player doc and its owner-only playerPrivate doc (contact data, DOB,
@@ -34,13 +41,47 @@ export interface CleanupSummary {
   photosDeleted: number;
   privateDeleted: number;
   mcpDeleted: number;
+  kidsDeleted: number;
+  safetyReportsAnonymized: number;
+  activityDeleted: number;
 }
 
 function idVariants(id: string): string[] {
   return [...new Set([id, id.toUpperCase(), id.toLowerCase()])];
 }
 
-async function tournamentOpen(db: Firestore, tournamentId: string, cache: Map<string, boolean>): Promise<boolean> {
+/**
+ * My Family: a removed kid leaves tournaments that haven't started or been
+ * drawn. Their solo entries are deleted; a pair entry passes to the partner
+ * (now solo); as a partner they are taken off. memberUids are recomputed. Kids never hold team entries. Entries
+ * in drawn tournaments stay as history, like an adult's.
+ */
+export async function removeKidEntries(db: Firestore, kidId: string): Promise<number> {
+  const id = kidId.toUpperCase();
+  const open = new Map<string, boolean>();
+  let n = 0;
+  for (const doc of (await db.collection("registrations").where("playerId", "==", id).get()).docs) {
+    if (!(await tournamentOpen(db, doc.get("tournamentId"), open))) continue;
+    const partnerId = doc.get("partnerId");
+    if (typeof partnerId === "string" && partnerId) {
+      // The partner keeps the entry, now solo.
+      await doc.ref.update({ playerId: partnerId, partnerId: FieldValue.delete() });
+      await syncRegistrationMemberUids(db, doc.id);
+    } else {
+      await doc.ref.delete();
+    }
+    n++;
+  }
+  for (const doc of (await db.collection("registrations").where("partnerId", "==", id).get()).docs) {
+    if (!(await tournamentOpen(db, doc.get("tournamentId"), open))) continue;
+    await doc.ref.update({ partnerId: FieldValue.delete() });
+    await syncRegistrationMemberUids(db, doc.id);
+    n++;
+  }
+  return n;
+}
+
+export async function tournamentOpen(db: Firestore, tournamentId: string, cache: Map<string, boolean>): Promise<boolean> {
   if (cache.has(tournamentId)) return cache.get(tournamentId)!;
   let open = false;
   for (const id of idVariants(tournamentId)) {
@@ -64,7 +105,7 @@ export async function cleanupAccount(db: Firestore, uid: string): Promise<Cleanu
   const summary: CleanupSummary = {
     playerDeleted: false, sessionsLeft: 0, sessionsCancelled: 0,
     registrationsDeleted: 0, partnerCleared: 0, notificationsDeleted: 0, photosDeleted: 0,
-    privateDeleted: 0, mcpDeleted: 0,
+    privateDeleted: 0, mcpDeleted: 0, kidsDeleted: 0, activityDeleted: 0, safetyReportsAnonymized: 0,
   };
   const me = await playerForUid(db, uid);
 
@@ -124,6 +165,22 @@ export async function cleanupAccount(db: Firestore, uid: string): Promise<Cleanu
     }
   }
 
+  // My Family: kid profiles this account manages go with it.
+  for (const kid of (await db.collection(FAMILY_MEMBERS).where("managedByUid", "==", uid).get()).docs) {
+    try {
+      await leaveKidSessions(db, kid.id, uid);
+      await removeKidEntries(db, kid.id);
+      await deleteCoachDataFor(db, kid.id);
+      await removeKidData(db, kid.id);
+      summary.kidsDeleted++;
+    } catch (err) {
+      logger.warn(`cleanupAccount: kid ${kid.id} for ${uid}`, err);
+    }
+  }
+
+  // "We played today" logs and progress this account owns (its own and any left over).
+  summary.activityDeleted = await deleteProgressFor(db, "ownerUid", uid);
+
   // Inbox.
   for (;;) {
     const snap = await db.collection("notifications").where("recipientId", "==", uid).limit(400).get();
@@ -162,6 +219,12 @@ export async function cleanupAccount(db: Firestore, uid: string): Promise<Cleanu
     summary.mcpDeleted = await deleteMcpDataForUser(db, uid);
   } catch (err) {
     logger.error(`cleanupAccount ${uid}: mcp data`, err);
+  }
+  // Safety reports stay (safety record) without who sent them.
+  try {
+    summary.safetyReportsAnonymized = await forgetSafetyReporter(db, uid);
+  } catch (err) {
+    logger.error(`cleanupAccount ${uid}: safety reports`, err);
   }
   logger.info(`cleanupAccount ${uid}`, summary);
   return summary;

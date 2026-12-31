@@ -4,6 +4,7 @@ import { Firestore, getFirestore, Timestamp } from "firebase-admin/firestore";
 import { INVITES, REVOKED_CODE_TTL_MS } from "../services/privateSessions";
 import { RegistrationDoc, registrationPlayerIds } from "../types";
 import { clearStaleTokens } from "../services/tokenCleanup";
+import { accountUidFor, isJunior } from "../services/family";
 
 /**
  * Runs every hour. Cleans up stale data and logs health metrics.
@@ -140,13 +141,19 @@ export const dailyReminders = onSchedule("every day 00:00", async () => {
     // Look up firebaseUid for each player and write reminder notifications
     for (const playerDocId of playerDocIds) {
       const playerDoc = await db.collection("players").doc(playerDocId).get();
-      const firebaseUid = playerDoc.data()?.firebaseUid as string | undefined;
+      // A junior's reminder goes to the parent's inbox, with the kid's nickname.
+      const junior = isJunior(playerDoc.data());
+      const firebaseUid = await accountUidFor(db, playerDoc.data(), playerDoc.id);
       if (!firebaseUid) continue;
+      const nickname = junior
+        ? (await db.collection("familyMembers").doc(playerDoc.id.toUpperCase()).get()).get("nickname") as string | undefined
+        : undefined;
 
       await db.collection("notifications").add({
         recipientId: firebaseUid,
         type: "tournament_reminder",
-        title: "Tournament Tomorrow!",
+        ...(junior ? { forPlayerId: playerDoc.id.toUpperCase() } : {}),
+        title: nickname ? `${nickname}: Tournament Tomorrow!` : "Tournament Tomorrow!",
         body: `${tournament.title} at ${tournament.location} is tomorrow. Get ready!`,
         tournamentId,
         read: false,

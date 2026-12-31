@@ -39,7 +39,8 @@ export async function runAutoCloseSessions(db: Firestore, now: Date): Promise<vo
         const snap = await tx.get(doc.ref);
         const s = snap.data();
         if (!s || !isActiveSession(s)) return null;
-        const played = ((s.attendeeIds as string[] | undefined) ?? []).length > 1;
+        // The host is an attendee, except in Kids & juniors sessions.
+        const played = ((s.attendeeIds as string[] | undefined) ?? []).length > (s.audience === "kids" ? 0 : 1);
         tx.update(doc.ref, {
           status: played ? "completed" : "cancelled",
           autoClosed: played ? "ended" : "noPlayers",

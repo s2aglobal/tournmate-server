@@ -3,7 +3,8 @@ import { logger } from "firebase-functions/v2";
 import { getFirestore, FieldValue, Firestore, Timestamp, DocumentData } from "firebase-admin/firestore";
 import { sendToRegionTopicExcluding, sendToCountryTopicExcluding, sendToPlayer } from "../services/notifications";
 import { deviceTokenFor } from "../services/playerPrivate";
-import { PlayerDoc, parseSportType, sportName, sportEmoji } from "../types";
+import { PlayerDoc, SportType, parseSportType, sportName, sportEmoji } from "../types";
+import { audienceOf } from "../services/familySessions";
 import {
   ClashingSession,
   MAX_UPCOMING_HOSTED_SESSIONS,
@@ -88,6 +89,7 @@ export const onPlaySessionCreated = onDocumentCreated(
     // Notify players of this sport only (badminton uses the original topics).
     const sport = parseSportType(data.sportType);
     const emoji = sportEmoji(sport);
+    const { label, agePrefix } = broadcastLabel(sport, data);
 
     // Exclude the creator from receiving their own notification
     const creatorUid = data.hostId || "";
@@ -106,8 +108,8 @@ export const onPlaySessionCreated = onDocumentCreated(
         data.countryCode,
         data.postalCode,
         creatorUid,
-        `${sportName(sport)} Open Play Near You! ${emoji}`,
-        `${data.title} on ${fullDateStr} at ${data.venue}`,
+        `${label} Near You! ${emoji}`,
+        `${agePrefix}${data.title} on ${fullDateStr} at ${data.venue}`,
         { type: "session_created", sessionId, createdBy: creatorUid },
         sport,
       );
@@ -117,8 +119,8 @@ export const onPlaySessionCreated = onDocumentCreated(
         data.countryCode,
         data.postalCode,
         creatorUid,
-        `${sportName(sport)} Open Play in ${data.venue}! ${emoji}`,
-        `${data.title} on ${fullDateStr}`,
+        `${label} in ${data.venue}! ${emoji}`,
+        `${agePrefix}${data.title} on ${fullDateStr}`,
         { type: "session_created", sessionId, createdBy: creatorUid },
         sport,
       );
@@ -127,8 +129,8 @@ export const onPlaySessionCreated = onDocumentCreated(
         data.countryCode,
         "",
         creatorUid,
-        `${sportName(sport)} Open Play in ${data.venue}! ${emoji}`,
-        `${data.title} on ${fullDateStr}`,
+        `${label} in ${data.venue}! ${emoji}`,
+        `${agePrefix}${data.title} on ${fullDateStr}`,
         { type: "session_created", sessionId, createdBy: creatorUid },
         sport,
       );
@@ -223,5 +225,27 @@ async function notifyHost(db: Firestore, hostUid: string, sessionId: string, bod
   const token = snap.empty ? undefined : await deviceTokenFor(db, snap.docs[0].data(), snap.docs[0].id);
   if (token) {
     await sendToPlayer(token, title, body, { type: "session_cancelled", sessionId });
+  }
+}
+
+/**
+ * My Family (slice 3b): the region/country push says who a session is for.
+ * "Kids' Badminton" + "Ages 8–12 · …", "Family Badminton", "Badminton Open
+ * Play (18+)"; everyone else keeps "Badminton Open Play".
+ */
+export function broadcastLabel(sport: SportType, data: DocumentData): { label: string; agePrefix: string } {
+  const name = sportName(sport);
+  switch (audienceOf(data)) {
+  case "kids": {
+    const ages = typeof data.ageMin === "number" && typeof data.ageMax === "number"
+      ? `Ages ${data.ageMin}\u2013${data.ageMax} · ` : "";
+    return { label: `Kids' ${name}`, agePrefix: ages };
+  }
+  case "family":
+    return { label: `Family ${name}`, agePrefix: "" };
+  case "adults":
+    return { label: `${name} Open Play (18+)`, agePrefix: "" };
+  default:
+    return { label: `${name} Open Play`, agePrefix: "" };
   }
 }

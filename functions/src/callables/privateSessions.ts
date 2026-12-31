@@ -2,7 +2,9 @@ import { onCall } from "firebase-functions/v2/https";
 import { DocumentData, FieldValue, Firestore, Timestamp, getFirestore } from "firebase-admin/firestore";
 import { fail } from "./errors";
 import { CALLABLE_OPTS, Data, dataOf, formatWhen, requirePlayer, requireString, requireUid } from "./shared";
-import { joinInTx, notifyHostOfJoin, notifyPromotedPlayers, promoteWaitlisted, sessionData } from "./openPlay";
+import { attendeeUidsWithPromoted, joinPeopleInTx, joinResponse, notifyHostOfJoins, notifyPromotedPlayers, promoteWaitlisted, sessionData } from "./openPlay";
+import { audienceOf, familyKidIds, kidParent, resolveJoinPeople } from "../services/familySessions";
+import { accountUidFor, isJunior } from "../services/family";
 import { PRIVATE_SESSIONS, sessionCapacity, sessionWindow } from "../services/openPlay";
 import { PlayerRef, playerById, playerForUid, sameId } from "../services/identity";
 import { notifyPlayer } from "../services/notifyPlayer";
@@ -113,6 +115,10 @@ async function previewOf(db: Firestore, sessionId: string, s: DocumentData, memb
     waitlistCount: stringIds(s.waitlistIds).length,
     status: (s.status ?? "active") === "active" && start.getTime() <= Date.now() ? "started" : (s.status ?? "active"),
     memberState,
+    // My Family: who it's for, so the invite view can offer "Who's playing?".
+    audience: audienceOf(s),
+    ageMin: typeof s.ageMin === "number" ? s.ageMin : null,
+    ageMax: typeof s.ageMax === "number" ? s.ageMax : null,
   };
 }
 
@@ -150,7 +156,8 @@ export const previewInvite = onCall(CALLABLE_OPTS, async (req) => {
 // ─── joinByInvite ───────────────────────────────────────
 
 /**
- * joinByInvite({ code }) -> { sessionId, status: "joined" | "waitlisted" }.
+ * joinByInvite({ code, forPlayerIds? }) -> { sessionId, status, results }.
+ * `forPlayerIds`: "Who's playing?" (the caller and/or their kids), same rules as joinSession.
  * Same checks as joinSession, plus INVITE_INVALID / INVITE_RESET and
  * REMOVED_FROM_SESSION. Idempotent: someone already in gets their status.
  */
@@ -167,15 +174,17 @@ export const joinByInvite = onCall(CALLABLE_OPTS, async (req) => {
     if (s.inviteCode !== code) fail("failed-precondition", "INVITE_RESET", RESET_MESSAGE);
     if (s.status === "cancelled") fail("failed-precondition", "SESSION_CLOSED", CANCELLED_MESSAGE);
     if (revoked) fail("failed-precondition", "INVITE_RESET", RESET_MESSAGE);
-    const me = await requirePlayer(db, uid, tx);
+    const { me, people } = await resolveJoinPeople(db, uid, dataOf(req).forPlayerIds, tx, dataOf(req).timeZone);
     const state = await tx.get(hostStateRef(db, sessionId));
-    if (stringIds(state.get("removedUids")).includes(uid)) {
+    const removedIds = stringIds(state.get("removedPlayerIds"));
+    if (stringIds(state.get("removedUids")).includes(uid)
+        || people.some((p) => removedIds.some((id) => sameId(id, p.player.id)))) {
       fail("permission-denied", "REMOVED_FROM_SESSION", "The host removed you from this session.");
     }
-    return joinInTx(db, tx, ref, sessionId, s, me, uid);
+    return joinPeopleInTx(db, tx, ref, sessionId, s, me, people, uid);
   });
-  if (result.added) await notifyHostOfJoin(db, sessionId, result.session, result.me, result.status);
-  return { sessionId, status: result.status };
+  await notifyHostOfJoins(db, sessionId, result.session, result.results);
+  return { sessionId, ...joinResponse(result.results) };
 });
 
 // ─── resetInviteLink ────────────────────────────────────
@@ -337,10 +346,15 @@ export const removeSessionPlayer = onCall(CALLABLE_OPTS, async (req) => {
     if (!snap.exists) fail("not-found", "NOT_FOUND", "This session no longer exists.");
     const s = snap.data()!;
     if (s.hostId !== uid) fail("permission-denied", "NOT_HOST", "Only the host can remove players.");
-    const targetUid = target.data.firebaseUid ?? null;
-    if (targetUid === uid) fail("invalid-argument", "INVALID_ARGUMENT", "You can't remove yourself. Cancel the session instead.");
+    // A kid's account is their parent's.
+    const targetUid = (await accountUidFor(db, target.data, target.id, tx)) ?? null;
+    if (targetUid === uid && !isJunior(target.data)) {
+      fail("invalid-argument", "INVALID_ARGUMENT", "You can't remove yourself. Cancel the session instead.");
+    }
     const stateRef = hostStateRef(db, sessionId);
     const state = await tx.get(stateRef);
+    const kidParentId = isJunior(target.data) ? (await kidParent(db, target.id, tx))?.playerId ?? null : null;
+    const familyKids = isJunior(target.data) && targetUid ? await familyKidIds(db, targetUid, tx) : new Set<string>();
 
     const attendees = stringIds(s.attendeeIds);
     const waitlist = stringIds(s.waitlistIds);
@@ -362,13 +376,21 @@ export const removeSessionPlayer = onCall(CALLABLE_OPTS, async (req) => {
       invitedPlayerIds: stringIds(s.invitedPlayerIds).filter((id) => !sameId(id, playerId)),
     };
     if (targetUid) {
-      const uids = stringIds(s.attendeeUids).filter((u) => u !== targetUid);
-      if (promoted?.data.firebaseUid && !uids.includes(promoted.data.firebaseUid)) uids.push(promoted.data.firebaseUid);
-      update.attendeeUids = uids;
-      update.memberUids = stringIds(s.memberUids).filter((u) => u !== targetUid);
-      update.invitedUids = stringIds(s.invitedUids).filter((u) => u !== targetUid);
+      // Removing a kid blocks that kid only; the parent (and siblings) stay.
+      const kid = isJunior(target.data);
+      const familyLeft = kid
+        ? [...update.attendeeIds as string[], ...update.waitlistIds as string[]].some((id) =>
+          sameId(id, kidParentId ?? "") || familyKids.has(id.toUpperCase()))
+        : false;
+      let uids = stringIds(s.attendeeUids);
+      if (!familyLeft) uids = uids.filter((u) => u !== targetUid);
+      update.attendeeUids = attendeeUidsWithPromoted(uids, promoted ? [promoted] : []);
+      if (!kid) {
+        update.memberUids = stringIds(s.memberUids).filter((u) => u !== targetUid);
+        update.invitedUids = stringIds(s.invitedUids).filter((u) => u !== targetUid);
+      }
       tx.set(stateRef, {
-        removedUids: [...new Set([...stringIds(state.get("removedUids")), targetUid])],
+        removedUids: kid ? stringIds(state.get("removedUids")) : [...new Set([...stringIds(state.get("removedUids")), targetUid])],
         removedPlayerIds: [...new Set([...stringIds(state.get("removedPlayerIds")), target.id])],
       }, { merge: true });
     }
@@ -383,7 +405,7 @@ export const removeSessionPlayer = onCall(CALLABLE_OPTS, async (req) => {
       title: "Removed from session",
       body: `The host removed you from "${result.session.title || "Open Play"}".`,
       data: sessionData(sessionId, result.session),
-    });
+    }, target.id);
   }
   if (result.promoted) {
     await notifyPromotedPlayers(db, sessionId, result.session, [result.promoted]);

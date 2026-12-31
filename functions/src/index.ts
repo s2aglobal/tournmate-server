@@ -11,6 +11,7 @@ export { onTournamentCancelled } from "./triggers/onTournamentCancelled";
 export { onRegistrationCreated } from "./triggers/onRegistrationCreated";
 export { onRegistrationDeleted } from "./triggers/onRegistrationDeleted";
 export { onMatchFinished } from "./triggers/onMatchFinished";
+export { onMatchFamilyProgress } from "./triggers/onMatchFamilyProgress";
 export { onPlaySessionCreated } from "./triggers/onPlaySessionCreated";
 export { onSessionJoined } from "./triggers/onSessionJoined";
 export { onPrivateSessionUpdated } from "./triggers/onPrivateSessionUpdated";
@@ -26,6 +27,13 @@ export {
 } from "./callables/privateSessions";
 export { setGender, setProfilePhoto, removeProfilePhoto } from "./callables/profile";
 export { deleteAccount } from "./callables/account";
+export { addKid, updateKid, removeKid, setPinned } from "./callables/family";
+export {
+  createCoachLink, listCoachLinks, stopCoachLink, previewCoachLink, sendCoachNote, reviewCoachNote,
+} from "./callables/coachNotes";
+export { reportSafetyConcern } from "./callables/safetyReports";
+export { onSafetyReportCreated } from "./triggers/safetyReports";
+export { logActivity, editActivity, deleteActivity, setGoal } from "./callables/familyActivity";
 export { findPlayerByContact, updatePrivateProfile } from "./callables/playerPrivate";
 export { submitFeedback } from "./callables/feedback";
 export { ratePlayer, deleteRating, reportRating } from "./callables/ratings";
@@ -33,7 +41,7 @@ export { onRatingCreated } from "./triggers/onRatingCreated";
 export { ratingReportDigest } from "./triggers/ratingReportEmails";
 export { onFeedbackCreated, feedbackDailyDigest } from "./triggers/feedbackEmails";
 export { orphanAccountSweep } from "./triggers/orphanAccountSweep";
-export { register, withdraw, joinAsPartner, changePartner, updateRoster, setRoles } from "./callables/registrations";
+export { register, withdraw, joinAsPartner, changePartner, updateRoster, setRoles, previewEntry } from "./callables/registrations";
 export { generateDraw, advanceRound, resetDraw, generateRandomPairs, createManualMatches } from "./callables/draw";
 export { submitScore, confirmScore, disputeScore, resolveDispute } from "./callables/scores";
 export { setTournamentAwards } from "./callables/awards";
