@@ -23,8 +23,20 @@ export const SAFETY_REASON_LABELS: Record<SafetyReason, string> = {
   wrong_age_group: "Someone in the wrong age group",
   other: "Something else",
 };
-export const SAFETY_TARGETS = ["session", "tournament"] as const;
+export const SAFETY_TARGETS = [
+  "session", "tournament",
+  // Partner search (services/partnerReports.ts).
+  "partner_post", "partner_request", "partner_card", "kid_partner_request", "partner_chat",
+] as const;
 export type SafetyTarget = (typeof SAFETY_TARGETS)[number];
+const TARGET_LABELS: Record<string, string> = {
+  tournament: "Tournament",
+  partner_post: "Partner post",
+  partner_request: "Partner request",
+  partner_card: "Kid Partner card",
+  kid_partner_request: "Kid partner request",
+  partner_chat: "Partner chat",
+};
 export const SAFETY_NOTE_MAX = 500;
 export const SAFETY_DAILY_LIMIT = 5;
 export const SAFETY_KEEP_MS = 365 * 24 * 3600_000;
@@ -45,7 +57,7 @@ export function buildSafetyAlert(d: DocumentData, id: string, projectId = curren
   const rows: [string, string][] = [
     ["Reason", SAFETY_REASON_LABELS[reason]],
     ["Note", typeof d.note === "string" && d.note ? d.note : "(none)"],
-    ["About", `${d.targetType === "tournament" ? "Tournament" : d.isPrivate ? "Private session" : "Open Play session"}: ${d.targetTitle ?? "(untitled)"} (${d.targetId})`],
+    ["About", `${TARGET_LABELS[d.targetType as string] ?? (d.isPrivate ? "Private session" : "Open Play session")}: ${d.targetTitle ?? "(untitled)"} (${d.targetId})`],
     ["Kids involved", d.involvesKids ? `yes (${d.kidCount ?? 0} kid${d.kidCount === 1 ? "" : "s"} in it)` : "no"],
     ["Host / organizer uid", d.hostUid ?? "unknown"],
     ["Reporter", d.reporterPlayerId ? `${d.reporterName ?? "(no name)"} (${d.reporterPlayerId})` : "unknown"],

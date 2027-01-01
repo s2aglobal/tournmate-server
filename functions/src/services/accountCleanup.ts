@@ -11,6 +11,8 @@ import { deleteCoachDataFor } from "./coachNotes";
 import { forgetSafetyReporter } from "./safetyReports";
 import { deleteProgressFor } from "./familyProgress";
 import { syncRegistrationMemberUids } from "./memberUids";
+import { deletePartnerDataForUser } from "./partnerCleanup";
+import { deleteKidPartnerData } from "../callables/kidPartners";
 
 /*
  * Removes what a deleted account leaves behind (deleteAccount callable and
@@ -28,6 +30,8 @@ import { syncRegistrationMemberUids } from "./memberUids";
  *    device token)
  *  - Muse / MCP connections and data: grants (refresh tokens), auth codes,
  *    audit log, idempotency results, drafts (mcp/accountData.ts)
+ *  - partner search: posts, requests, share codes, blocks, kid Partner cards,
+ *    looking-for entries; chats are closed and their messages deleted
  * Past sessions, drawn tournaments, matches and ratings stay as history.
  */
 
@@ -44,6 +48,7 @@ export interface CleanupSummary {
   kidsDeleted: number;
   safetyReportsAnonymized: number;
   activityDeleted: number;
+  partnerDeleted: number;
 }
 
 function idVariants(id: string): string[] {
@@ -105,7 +110,7 @@ export async function cleanupAccount(db: Firestore, uid: string): Promise<Cleanu
   const summary: CleanupSummary = {
     playerDeleted: false, sessionsLeft: 0, sessionsCancelled: 0,
     registrationsDeleted: 0, partnerCleared: 0, notificationsDeleted: 0, photosDeleted: 0,
-    privateDeleted: 0, mcpDeleted: 0, kidsDeleted: 0, activityDeleted: 0, safetyReportsAnonymized: 0,
+    privateDeleted: 0, mcpDeleted: 0, kidsDeleted: 0, activityDeleted: 0, safetyReportsAnonymized: 0, partnerDeleted: 0,
   };
   const me = await playerForUid(db, uid);
 
@@ -171,6 +176,7 @@ export async function cleanupAccount(db: Firestore, uid: string): Promise<Cleanu
       await leaveKidSessions(db, kid.id, uid);
       await removeKidEntries(db, kid.id);
       await deleteCoachDataFor(db, kid.id);
+      await deleteKidPartnerData(db, kid.id);
       await removeKidData(db, kid.id);
       summary.kidsDeleted++;
     } catch (err) {
@@ -219,6 +225,12 @@ export async function cleanupAccount(db: Firestore, uid: string): Promise<Cleanu
     summary.mcpDeleted = await deleteMcpDataForUser(db, uid);
   } catch (err) {
     logger.error(`cleanupAccount ${uid}: mcp data`, err);
+  }
+  // Partner search: posts, requests, share codes, blocks; chats are closed and their messages deleted.
+  try {
+    summary.partnerDeleted = await deletePartnerDataForUser(db, uid);
+  } catch (err) {
+    logger.error(`cleanupAccount ${uid}: partner data`, err);
   }
   // Safety reports stay (safety record) without who sent them.
   try {

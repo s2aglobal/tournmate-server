@@ -32,6 +32,18 @@ export {
   createCoachLink, listCoachLinks, stopCoachLink, previewCoachLink, sendCoachNote, reviewCoachNote,
 } from "./callables/coachNotes";
 export { reportSafetyConcern } from "./callables/safetyReports";
+// Partner search (flag off: config/app.partners / kidPartners + pilot uids).
+export {
+  partnerStatus, suggestEvents, addExternalEvent, createPartnerPost, listPartnerPosts, getPartnerPost, myPartnerActivity,
+  sendPartnerRequest, respondPartnerRequest, withdrawPartnerRequest, closePartnerPost, previewPartnerShare, blockPartnerUser,
+  listPartnerChat, sendPartnerChatMessage, closePartnerChat,
+} from "./callables/partners";
+export {
+  getPartnerCard, upsertPartnerCard, setPartnerVisibility, addPartnerResult, removePartnerResult, addLookingFor, closeLookingFor,
+  searchKidPartners, getKidPartnerCard, sendKidPartnerRequest, respondKidPartnerRequest, withdrawKidPartnerRequest,
+  listKidPartnerActivity,
+} from "./callables/kidPartners";
+export { dailyPartnerJobs } from "./triggers/partnerJobs";
 export { onSafetyReportCreated } from "./triggers/safetyReports";
 export { logActivity, editActivity, deleteActivity, setGoal } from "./callables/familyActivity";
 export { findPlayerByContact, updatePrivateProfile } from "./callables/playerPrivate";
