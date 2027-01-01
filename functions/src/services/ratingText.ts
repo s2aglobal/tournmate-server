@@ -77,7 +77,7 @@ function squeezeAll(word: string): string {
   return word.replace(/(.)\1+/g, "$1");
 }
 
-function hasProfanity(text: string): boolean {
+export function hasProfanity(text: string): boolean {
   const norm = normalise(text);
   const tokens = norm.split(/[^a-z]+/).filter(Boolean);
   // Join runs of single letters ("f u c k", "f.u.c.k").

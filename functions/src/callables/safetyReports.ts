@@ -10,9 +10,10 @@ import {
   SafetyTarget, sessionInvolvesKids,
 } from "../services/safetyReports";
 import { AgeGroup } from "../types";
+import { isPartnerTarget, maybePauseCard, partnerReportTarget } from "../services/partnerReports";
 
 /*
- * reportSafetyConcern({ targetType: "session" | "tournament", targetId, reason, note?, platform?, appVersion? })
+ * reportSafetyConcern({ targetType: "session" | "tournament" | partner targets (services/partnerReports.ts), targetId, reason, note?, platform?, appVersion? })
  *   -> { status: "reported" | "already_reported" }
  *
  * Any signed-in player (no family flag needed: reports are always welcome).
@@ -74,6 +75,13 @@ export const reportSafetyConcern = onCall(CALLABLE_OPTS, async (req) => {
         || [...people, ...ids(doc.invitedPlayerIds)].some((p) => mine.some((m) => same(p, m)) || myKidIds.has(p.toLowerCase()));
       if (!allowed) fail("not-found", "NOT_FOUND", "We couldn't find that session.");
     }
+  } else if (isPartnerTarget(targetType)) {
+    const t = await partnerReportTarget(db, uid, targetType, targetId);
+    doc = { title: t.title };
+    storedId = t.id;
+    involvesKids = t.involvesKids;
+    hostUid = t.otherUid;
+    people = t.kidIds;
   } else {
     let snap = await db.collection("tournaments").doc(targetId).get();
     if (!snap.exists && targetId !== targetId.toUpperCase()) snap = await db.collection("tournaments").doc(targetId.toUpperCase()).get();
@@ -120,6 +128,7 @@ export const reportSafetyConcern = onCall(CALLABLE_OPTS, async (req) => {
     createdAt: FieldValue.serverTimestamp(),
     deleteAt: Timestamp.fromMillis(now.toMillis() + SAFETY_KEEP_MS),
   });
+  if (targetType === "partner_card") await maybePauseCard(db, storedId);
   return { status: "reported" as const };
 });
 

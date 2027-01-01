@@ -9,6 +9,7 @@ import { SESSION_COLLECTIONS } from "../services/openPlay";
 import { loadFamilySports } from "../config/familySports";
 import { countRate } from "../services/privateSessions";
 import { deleteCoachDataFor } from "../services/coachNotes";
+import { deleteKidPartnerData } from "./kidPartners";
 import { canonicalPlayerId } from "../services/identity";
 import {
   ADD_KID_PER_DAY, CONSENT_VERSION, FAMILY_MEMBERS, JUNIOR_KIND, KID_LEVELS, KidLevel, MAX_KIDS, NICKNAME_MAX,
@@ -243,6 +244,7 @@ export const removeKid = onCall(CALLABLE_OPTS, async (req) => {
   await leaveKidSessions(db, kid.id, uid);
   await removeKidEntries(db, kid.id);
   await deleteCoachDataFor(db, kid.id);
+  await deleteKidPartnerData(db, kid.id);
   await removeKidData(db, kid.id);
   return { removed: true };
 });

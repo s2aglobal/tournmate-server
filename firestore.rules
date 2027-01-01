@@ -633,6 +633,41 @@ service cloud.firestore {
     match /safetyReports/{id} {
       allow read, write: if false;
     }
+    // ─── Partner search (partner-search specs) ────────
+    // Server only: every read and write goes through the partner callables
+    // (callables/partners.ts, kidPartners.ts), so the adult/junior split,
+    // the "give to get" rule for kid cards, blocks and moderation are
+    // enforced in one place. Chats too: the apps poll listPartnerChat.
+    match /eventListings/{id} {
+      allow read, write: if false;
+    }
+    match /partnerPosts/{id} {
+      allow read, write: if false;
+    }
+    match /partnerRequests/{id} {
+      allow read, write: if false;
+    }
+    match /partnerShareCodes/{code} {
+      allow read, write: if false;
+    }
+    match /partnerChats/{chatId} {
+      allow read, write: if false;
+      match /messages/{messageId} {
+        allow read, write: if false;
+      }
+    }
+    match /partnerBlocks/{uid} {
+      allow read, write: if false;
+    }
+    match /partnerCards/{kidId} {
+      allow read, write: if false;
+    }
+    match /kidLookingFor/{id} {
+      allow read, write: if false;
+    }
+    match /kidPartnerRequests/{id} {
+      allow read, write: if false;
+    }
     // "We played today": logs and derived progress for Me and my kids.
     // Read with `where ownerUid == uid`; written by the callables only.
     match /activityLogs/{logId} {
